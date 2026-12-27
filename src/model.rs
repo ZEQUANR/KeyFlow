@@ -287,6 +287,9 @@ pub struct Library {
     pub items: Items,
     pub index: usize,
     pub motion: bool,
+    // Display-only names stay in the local library, outside exported macros.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub aliases: std::collections::BTreeMap<String, String>,
 }
 impl Library {
     pub fn examples() -> Self {
@@ -311,10 +314,24 @@ impl Library {
             },
             index: 0,
             motion: false,
+            aliases: Default::default(),
         }
     }
     pub fn current(&self) -> &Macro {
         &self.items.list[self.index]
+    }
+    pub fn alias(&self, path: &str) -> &str {
+        self.aliases
+            .get(&path.to_ascii_lowercase())
+            .map_or("", String::as_str)
+    }
+    pub fn set_alias(&mut self, path: &str, name: &str) {
+        let key = path.to_ascii_lowercase();
+        if name.is_empty() {
+            self.aliases.remove(&key);
+        } else {
+            self.aliases.insert(key, name.into());
+        }
     }
     pub fn edit(&mut self) -> &mut Macro {
         &mut self.items.list[self.index]

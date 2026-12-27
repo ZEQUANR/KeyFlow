@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "keyflow"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "png",
  "quick-xml 0.38.4",

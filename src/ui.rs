@@ -9,7 +9,12 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 
 pub fn render(ui: &Editor, lib: &Library, index: i32) {
     let m = lib.current();
-    ui.set_target_label(m.target.label().into());
+    let label = match &m.target {
+        Target::Program(path) if !lib.alias(path).is_empty() => lib.alias(path),
+        Target::Program(path) => program::known(path).unwrap_or_else(|| m.target.label()),
+        _ => m.target.label(),
+    };
+    ui.set_target_label(label.into());
     ui.set_restricted(!m.target.is_any());
     ui.set_rebind(m.target == Target::Rebind);
     let p = Plan::new(m);
@@ -202,21 +207,28 @@ pub fn dialog(ui: &Editor, kind: &str, heading: &str, note: &str, ok: &str) {
     ui.set_warning("".into());
     ui.set_dialog(kind.into());
 }
-pub fn target_dialog(ui: &Editor, rule: &Target, paths: Vec<String>) {
+pub fn target_dialog(ui: &Editor, lib: &Library, windows: Vec<(String, String)>) {
     ui.set_clear_target(false);
-    ui.set_program_path(if let Target::Program(path) = rule {
+    ui.set_program_path(if let Target::Program(path) = &lib.current().target {
         path.as_str().into()
     } else {
         Default::default()
     });
+    ui.set_local_alias(lib.alias(&ui.get_program_path()).into());
     ui.set_programs(model(
-        paths
+        windows
             .into_iter()
-            .map(|path| {
-                let app = Target::Program(path.clone());
-                Item {
-                    name: app.label().into(),
-                    detail: path.into(),
+            .map(|(path, caption)| {
+                let alias = lib.alias(&path);
+                ProgramRow {
+                    name: if alias.is_empty() {
+                        program::display_name(&path, &caption, "").into()
+                    } else {
+                        alias.into()
+                    },
+                    custom: !alias.is_empty(),
+                    file: program::filename(&path).into(),
+                    path: path.into(),
                     ..Default::default()
                 }
             })
@@ -226,14 +238,60 @@ pub fn target_dialog(ui: &Editor, rule: &Target, paths: Vec<String>) {
         ui,
         "target",
         "指定目标程序",
-        "绑定后开启游戏增强保护，发送前和输入时双重校验。失焦或退出即停，切回后需手动启动。拦截宏中的 Win 键、Alt + F4 和 Shift + Delete。",
+        "按 EXE 路径绑定，图标和名称仅供辨认。失焦或退出即停，切回后需手动启动。增强保护会拦截宏中的 Win 键、Alt + F4 和 Shift + Delete。",
         "保存设置",
     );
+}
+fn apply_resources(ui: &Editor, i: usize, path: &str, description: &str, pixels: Option<Vec<u8>>) {
+    let rows = ui.get_programs();
+    let Some(mut row) = rows.row_data(i) else {
+        return;
+    };
+    if row.path != path {
+        return;
+    }
+    if !row.custom && !description.is_empty() {
+        row.name = program::display_name(path, &row.name, description).into();
+    }
+    if let Some(pixels) = pixels {
+        let mut image =
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(program::SIZE, program::SIZE);
+        image.make_mut_bytes().copy_from_slice(&pixels);
+        row.icon = slint::Image::from_rgba8_premultiplied(image);
+    }
+    rows.set_row_data(i, row);
+}
+
+// File resources can be on slow drives. Show captions immediately and
+// populate each row in place, keeping the selected path and order stable.
+pub fn load_program_resources(ui: &Editor) {
+    let paths: Vec<_> = ui
+        .get_programs()
+        .iter()
+        .map(|row| row.path.to_string())
+        .collect();
+    let weak = ui.as_weak();
+    let _ = std::thread::Builder::new()
+        .name("keyflow-icons".into())
+        .spawn(move || {
+            for (i, path) in paths.into_iter().enumerate() {
+                let (description, pixels) = program::resources(&path);
+                if weak
+                    .upgrade_in_event_loop(move |ui| {
+                        apply_resources(&ui, i, &path, &description, pixels)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 }
 pub fn close_target(ui: &Editor) {
     ui.set_dialog("".into());
     ui.set_programs(Default::default());
     ui.set_program_path(Default::default());
+    ui.set_local_alias(Default::default());
     ui.set_clear_target(false);
 }
 pub fn export_dialog(ui: &Editor) {
@@ -318,13 +376,28 @@ pub fn previews(ui: &Editor) -> Result<(), String> {
     ui.set_saved("已保存到本机".into());
     let demo = r"C:\Demo\Game.exe";
     lib.edit().target = Target::Program(demo.into());
+    lib.set_alias(demo, "示例游戏");
     render(ui, &lib, -1);
     shot(ui, "build/rust.png")?;
     target_dialog(
         ui,
-        &Target::Program(demo.into()),
-        vec![demo.into(), r"C:\Windows\System32\notepad.exe".into()],
+        &lib,
+        vec![
+            (demo.into(), "Demo".into()),
+            (r"C:\Windows\System32\notepad.exe".into(), "Notepad".into()),
+            (r"C:\Windows\explorer.exe".into(), "Explorer".into()),
+        ],
     );
+    for (i, row) in ui.get_programs().iter().enumerate() {
+        let icon = if i == 0 {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| program::resources(p.to_str()?).1)
+        } else {
+            program::resources(&row.path).1
+        };
+        apply_resources(ui, i, &row.path, "", icon);
+    }
     shot(ui, "build/target-picker.png")?;
     close_target(ui);
     lib.edit().target = Target::Any;

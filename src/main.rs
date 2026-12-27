@@ -3,6 +3,7 @@ mod desktop;
 mod engine;
 mod model;
 mod output;
+mod program;
 mod protection;
 mod target;
 #[cfg(test)]
@@ -365,9 +366,22 @@ impl State {
                 } else {
                     return Err("请从列表选择程序或浏览 EXE 文件".into());
                 };
+                let mut previous_alias = None;
+                if let Target::Program(path) = &next {
+                    let alias = ui.get_local_alias();
+                    let name = alias.trim();
+                    if name.chars().count() > 32 || name.chars().any(char::is_control) {
+                        return Err("中文备注最多 32 个字符，请勿使用控制字符".into());
+                    }
+                    previous_alias = Some((path.clone(), self.lib.alias(path).to_owned()));
+                    self.lib.set_alias(path, name);
+                }
                 let old = std::mem::replace(&mut self.lib.edit().target, next);
                 if let Err(e) = self.store.save(&self.lib) {
                     self.lib.edit().target = old;
+                    if let Some((path, name)) = previous_alias {
+                        self.lib.set_alias(&path, &name);
+                    }
                     return Err(format!("未能保存，原设置保持不变。{e}"));
                 }
                 ui::close_target(ui);
@@ -521,7 +535,7 @@ impl State {
                         ui.get_programs()
                             .row_data(n as usize)
                             .ok_or("请重新选择程序")?
-                            .detail
+                            .path
                     }
                     "browse" => {
                         let Some(path) = self.desktop.program_file()? else {
@@ -539,7 +553,10 @@ impl State {
                     "clear-target" if ui.get_restricted() => Default::default(),
                     _ => return Ok(()),
                 };
-                ui.set_program_path(path);
+                if ui.get_program_path() != path {
+                    ui.set_local_alias(self.lib.alias(&path).into());
+                    ui.set_program_path(path);
+                }
                 ui.set_clear_target(action == "clear-target");
                 ui.set_warning("".into());
                 return Ok(());
@@ -592,12 +609,18 @@ impl State {
         match action {
             "target" => {
                 self.persist(ui)?;
-                let paths = if check_ui() {
-                    vec![r"C:\Demo\Game.exe".into()]
+                let windows = if check_ui() {
+                    vec![
+                        (r"C:\Demo\Game.exe".into(), "演示窗口".into()),
+                        (r"C:\Other\Game.exe".into(), "Other".into()),
+                    ]
                 } else {
                     target::running()
                 };
-                ui::target_dialog(ui, &self.lib.current().target, paths);
+                ui::target_dialog(ui, &self.lib, windows);
+                if !check_ui() {
+                    ui::load_program_resources(ui)
+                }
                 return Ok(());
             }
             "export" => {
@@ -905,12 +928,20 @@ fn connect(
             action("confirm", 0);
             assert_eq!(ui.get_steps().row_count(), 4);
             action("target", 0);
+            assert_eq!(ui.get_programs().row_data(0).unwrap().name, "演示窗口");
             action("program", 0);
+            ui.set_local_alias("示例游戏".into());
             action("confirm", 0);
-            assert_eq!(ui.get_target_label(), "Game.exe");
+            assert_eq!(ui.get_target_label(), "示例游戏");
             // Test installation on the UI thread without playing a macro.
             drop(Hooks::install(false, Some((Control::new(true).unwrap(), false))).unwrap());
             action("target", 0);
+            assert_eq!(ui.get_programs().row_data(0).unwrap().name, "示例游戏");
+            assert_eq!(ui.get_local_alias(), "示例游戏");
+            action("program", 1);
+            assert!(ui.get_local_alias().is_empty());
+            action("program", 0);
+            assert_eq!(ui.get_local_alias(), "示例游戏");
             action("clear-target", 0);
             action("cancel", 0);
             assert!(ui.get_restricted());
@@ -919,6 +950,11 @@ fn connect(
             assert!(!ui.get_export_all());
             action("confirm", 0);
             assert!(dir.join("roundtrip.json").exists());
+            assert!(
+                !std::fs::read_to_string(dir.join("roundtrip.json"))
+                    .unwrap()
+                    .contains("示例游戏")
+            );
             action("import", 0);
             assert_eq!(ui.get_dialog(), "import");
             action("cancel", 0);
@@ -941,6 +977,8 @@ fn connect(
             action("save", 0);
             let (_, lib, _) = Store::load(&dir).unwrap();
             assert_eq!(lib.current().name, "测试");
+            assert_eq!(lib.alias(r"C:\Demo\Game.exe"), "示例游戏");
+            assert_eq!(lib.alias(r"C:\Other\Game.exe"), "");
             assert_eq!(
                 lib.items.list[0].target,
                 Target::Program(r"C:\Demo\Game.exe".into())

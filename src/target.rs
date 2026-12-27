@@ -47,35 +47,44 @@ fn authorize(rule: &Target, actual: &str) -> Result<(), String> {
 }
 
 // Only query visible top-level application windows while the picker is open.
-pub fn running() -> Vec<String> {
+pub fn running() -> Vec<(String, String)> {
     unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> i32 {
+        let (pid, _) = owner(h);
+        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+            return 1;
+        }
         if unsafe {
-            IsWindowVisible(h) == 0
-                || GetWindowTextLengthW(h) == 0
-                || GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32 != 0
+            IsWindowVisible(h) == 0 || GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32 != 0
         } {
             return 1;
         }
-        let (pid, _) = owner(h);
-        if pid != 0 && pid != unsafe { GetCurrentProcessId() } {
-            let ids = unsafe { &mut *(data as *mut Vec<u32>) };
-            if !ids.contains(&pid) {
-                ids.push(pid)
-            }
+        let mut caption = [0u16; 256];
+        let len = unsafe { GetWindowTextW(h, caption.as_mut_ptr(), caption.len() as i32) };
+        if len > 0 {
+            let windows = unsafe { &mut *(data as *mut Vec<(u32, String)>) };
+            windows.push((pid, String::from_utf16_lossy(&caption[..len as usize])));
         }
         1
     }
-    let mut pids = Vec::<u32>::new();
+    let mut windows = Vec::<(u32, String)>::new();
     unsafe {
-        EnumWindows(Some(collect), (&mut pids as *mut Vec<u32>) as LPARAM);
+        EnumWindows(
+            Some(collect),
+            (&mut windows as *mut Vec<(u32, String)>) as LPARAM,
+        );
     }
-    let mut paths: Vec<String> = pids
+    windows.sort_by_key(|(pid, title)| (*pid, !crate::program::chinese(title)));
+    windows.dedup_by_key(|(pid, _)| *pid);
+    let mut paths: Vec<_> = windows
         .into_iter()
-        .filter_map(|pid| image(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?).ok())
-        .filter(|p| Target::valid_path(p))
+        .filter_map(|(pid, caption)| {
+            let path = image(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?).ok()?;
+            Target::valid_path(&path).then_some((path, caption))
+        })
         .collect();
-    paths.sort_by_cached_key(|p| p.to_ascii_lowercase());
-    paths.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    paths
+        .sort_by_cached_key(|(p, title)| (p.to_ascii_lowercase(), !crate::program::chinese(title)));
+    paths.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     paths
 }
 

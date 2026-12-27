@@ -49,13 +49,22 @@ fn make(steps: Vec<Step>) -> Macro {
     m.steps.list = steps;
     m
 }
-#[test]
-fn xml_import_and_atomic_save() {
+fn test_dir(case: &str) -> std::path::PathBuf {
+    // Windows can reuse process IDs while previous test artifacts still exist.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let dir = std::env::current_dir()
         .unwrap()
         .join("build")
-        .join(format!("import-{}", std::process::id()));
+        .join(format!("{case}-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
+    dir
+}
+#[test]
+fn xml_import_and_atomic_save() {
+    let dir = test_dir("import");
     let xml = include_bytes!("../tests/legacy.xml");
     fs::write(dir.join("macros.xml"), xml).unwrap();
     let (store, mut lib, status) = Store::load(&dir).unwrap();
@@ -72,14 +81,24 @@ fn xml_import_and_atomic_save() {
 }
 #[test]
 fn corrupt_config_preserved() {
-    let dir = std::env::current_dir()
-        .unwrap()
-        .join("build")
-        .join(format!("bad-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = test_dir("bad");
     fs::write(dir.join("macros.json"), "{").unwrap();
     assert!(Store::load(&dir).is_err());
     assert_eq!(fs::read_to_string(dir.join("macros.json")).unwrap(), "{");
+}
+#[test]
+fn display_alias_is_local_and_path_specific() {
+    let mut lib = Library::examples();
+    let old = serde_json::to_string(&lib).unwrap();
+    assert!(!old.contains("Aliases"));
+    lib = serde_json::from_str(&old).unwrap();
+    lib.set_alias(r"C:\Demo\Game.exe", "示例游戏");
+    let mut restored: Library =
+        serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+    assert_eq!(restored.alias(r"c:\demo\GAME.EXE"), "示例游戏");
+    assert_eq!(restored.alias(r"C:\Other\Game.exe"), "");
+    restored.set_alias(r"C:\Demo\Game.exe", "");
+    assert_eq!(serde_json::to_string(&restored).unwrap(), old);
 }
 #[test]
 fn roundtrip() {

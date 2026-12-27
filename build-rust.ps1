@@ -30,6 +30,7 @@ try {
         & .\build\target\release\keyflow.exe --preview | Out-Null
         if ($LASTEXITCODE) { throw 'Preview failed' }
         Copy-Item -LiteralPath build\rust.png -Destination preview-rust.png
+        Copy-Item -LiteralPath build\target-picker.png -Destination preview-programs.png
     }
     cargo rustc @opts -- -C target-feature=+crt-static
     if ($LASTEXITCODE) { throw 'Release build failed' }
