@@ -120,6 +120,12 @@ export component Editor inherits Window {
     in-out property <string> rapid-time;
     in property <string> dialog;
     in property <string> heading;
+    in property <string> target-label;
+    in property <bool> restricted;
+    in property <bool> rebind;
+    in property <[Item]> programs;
+    in property <string> program-path;
+    in property <bool> clear-target;
     in property <string> note;
     in property <string> warning;
     in property <string> confirm;
@@ -319,6 +325,13 @@ export component Editor inherits Window {
                         VerticalLayout {
                             width: settings.width; padding-left: 19px; padding-right: 20px; padding-bottom: 21px; spacing: 11px;
                             Heading {text: "执行设置"; height: 26px;}
+                            HorizontalLayout {height: 34px; spacing: 8px;
+                                Label {text: "目标程序"; width: 63px;}
+                                Btn {label: root.restricted ? root.target-label : "选择程序…"; danger: root.rebind; enabled: !root.busy; hit => {root.action("target",0);}}
+                            }
+                            Muted {height: 18px; text: root.rebind ? "请重新指定程序后再运行" : root.restricted ? "仅限此程序，失焦或退出即停止" : "未指定，仅锁定启动时的窗口";
+                                color: root.rebind ? #b82d43 : root.restricted ? #14765c : #657186;}
+                            Rule {}
                             Label {text: "运行模式"; height: 20px;}
                             Segments {names: ["单次","循环","连发"]; value: root.mode; pick(i) => {root.action("mode",i);}}
                             if root.rapid : HorizontalLayout {height: 34px;
@@ -361,10 +374,34 @@ export component Editor inherits Window {
         background: #0b19374d;
         TouchArea {}
         Rectangle {
-            width: 414px; height: form.preferred-height; background: white; border-radius: 13px;
+            width: root.dialog == "target" ? 524px : 414px; height: form.preferred-height; background: white; border-radius: 13px;
             form := VerticalLayout {
                 padding: 24px; spacing: 13px;
                 Heading {text: root.heading; font-size: 18px; height: 28px;}
+                if root.dialog == "target" : HorizontalLayout {height: 34px; spacing: 8px;
+                    Label {text: "正在运行的程序"; horizontal-stretch: 1;}
+                    if root.restricted : Btn {width: 90px; label: "解除限制"; danger: true; flat: true; hit => {root.action("clear-target",0);}}
+                    Btn {width: 106px; label: "浏览 EXE…"; hit => {root.action("browse",0);}}
+                }
+                if root.dialog == "target" : Rectangle {height: 162px; background: #f7f9fd; border-radius: 6px; clip: true;
+                    if root.programs.length == 0 : Muted {text: "没有可列出的程序，请浏览选择 EXE 文件"; horizontal-alignment: center;}
+                    apps := ListView {
+                        for app[i] in root.programs : Rectangle {
+                            height: 54px; width: apps.width - 14px;
+                            background: root.program-path == app.detail ? #e1eaff : hover.has-hover ? #eef2fb : transparent;
+                            VerticalLayout {padding-left: 12px; padding-right: 6px; padding-top: 6px; padding-bottom: 6px;
+                                Label {text: app.name; font-weight: 600;}
+                                Muted {text: app.detail;}
+                            }
+                            hover := TouchArea {mouse-cursor: pointer; clicked => {root.action("program",i);}}
+                        }
+                    }
+                }
+                if root.dialog == "target" : Label {
+                    height: 54px; wrap: char-wrap;
+                    text: root.clear-target ? "保存后，此宏可在任意前台程序中启动。" : root.program-path == "" ? "选择目标程序后，此宏只能在它的前台窗口中运行。" : "仅允许运行于  " + root.program-path;
+                    color: root.clear-target ? #ba3047 : #2850c8;
+                }
                 if root.dialog == "export" : Segments {
                     names: ["当前宏", "全部宏"]; value: root.export-all ? 1 : 0;
                     pick(i) => {root.export-all = i == 1;}

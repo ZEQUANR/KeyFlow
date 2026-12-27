@@ -203,6 +203,9 @@ pub trait Output {
     fn elapsed_ms(&self) -> u64;
     fn wait(&mut self, until: u64) -> Result<(), String>;
     fn send(&mut self, s: Step) -> Result<(), String>;
+    fn release_key(&mut self, s: Step) -> Result<(), String> {
+        self.send(s)
+    }
     fn progress(&mut self, round: u64, holding: bool);
 }
 
@@ -217,7 +220,7 @@ impl<T: Output> Guard<'_, T> {
         for s in self.held.drain(..).rev() {
             if self
                 .out
-                .send(Step {
+                .release_key(Step {
                     kind: Kind::Up,
                     at: false,
                     ..s

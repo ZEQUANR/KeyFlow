@@ -16,7 +16,10 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::*},
-        UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*, Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -156,9 +159,25 @@ unsafe extern "system" fn mouse_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(null_mut(), n, w, l) }
 }
 
+unsafe extern "system" fn foreground_event(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    PLAY.with_borrow(|p| {
+        if let Some((control, _)) = p {
+            control.foreground_changed(hwnd as isize)
+        }
+    })
+}
 pub struct Hooks {
     key: HHOOK,
     mouse: HHOOK,
+    foreground: HWINEVENTHOOK,
 }
 impl Hooks {
     pub fn install(motion: bool, play: Option<(Control, bool)>) -> Result<Self, String> {
@@ -167,6 +186,7 @@ impl Hooks {
             let mut h = Self {
                 key: SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), module, 0),
                 mouse: null_mut(),
+                foreground: null_mut(),
             };
             if h.key.is_null() {
                 return Err("无法安装快捷键钩子".into());
@@ -179,6 +199,19 @@ impl Hooks {
                 let mut cap = Capture::default();
                 cap.motion = motion;
                 RECORD.replace(Some((cap, Instant::now())));
+            } else {
+                h.foreground = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    null_mut(),
+                    Some(foreground_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if h.foreground.is_null() {
+                    return Err("无法监听前台窗口切换，已拒绝运行".into());
+                }
             }
             PLAY.replace(play);
             Ok(h)
@@ -200,6 +233,9 @@ impl Drop for Hooks {
             }
             if !self.mouse.is_null() {
                 UnhookWindowsHookEx(self.mouse);
+            }
+            if !self.foreground.is_null() {
+                UnhookWinEvent(self.foreground);
             }
         }
         RECORD.take();
@@ -361,6 +397,16 @@ pub struct Desktop {
 }
 impl Desktop {
     pub fn macro_file(&self, suggested: Option<&str>) -> Result<Option<PathBuf>, String> {
+        self.choose_file(suggested, false)
+    }
+    pub fn program_file(&self) -> Result<Option<PathBuf>, String> {
+        self.choose_file(None, true)
+    }
+    fn choose_file(
+        &self,
+        suggested: Option<&str>,
+        program: bool,
+    ) -> Result<Option<PathBuf>, String> {
         let mut file = vec![0u16; 32768];
         let saving = suggested.is_some();
         if let Some(name) = suggested {
@@ -374,13 +420,17 @@ impl Desktop {
             lpstrFile: file.as_mut_ptr(),
             nMaxFile: file.len() as u32,
             nFilterIndex: 1,
-            lpstrTitle: if saving {
+            lpstrTitle: if program {
+                w!("选择目标程序")
+            } else if saving {
                 w!("导出键序宏")
             } else {
                 w!("导入键序宏")
             },
-            lpstrDefExt: w!("json"),
-            lpstrFilter: if saving {
+            lpstrDefExt: if program { w!("exe") } else { w!("json") },
+            lpstrFilter: if program {
+                w!("可执行程序 (*.exe)\0*.exe\0")
+            } else if saving {
                 w!("键序宏文件 (*.json)\0*.json\0")
             } else {
                 w!("键序宏文件 (*.json;*.xml)\0*.json;*.xml\0")

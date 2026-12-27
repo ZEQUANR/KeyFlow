@@ -1,13 +1,14 @@
 use crate::{
     engine::{self, Output, Plan},
     model::*,
+    target::{EXITED, LOST, Session},
 };
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,17 +29,38 @@ fn handle(h: HANDLE) -> Result<OwnedHandle, String> {
 pub struct Control {
     cancel: Arc<OwnedHandle>,
     progress: Arc<AtomicU64>,
+    watched: Arc<AtomicIsize>,
+    focus_lost: Arc<AtomicBool>,
 }
 impl Control {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             cancel: Arc::new(handle(unsafe { CreateEventW(null(), 1, 0, null()) })?),
             progress: Arc::default(),
+            watched: Arc::default(),
+            focus_lost: Arc::default(),
         })
     }
     pub fn stop(&self) {
         unsafe {
             SetEvent(self.cancel.as_raw_handle());
+        }
+    }
+    pub fn watch(&self, window: isize) {
+        self.watched.store(window, Ordering::Release)
+    }
+    pub fn foreground_changed(&self, window: isize) {
+        let watched = self.watched.load(Ordering::Acquire);
+        if watched != 0 && watched != window {
+            self.focus_lost.store(true, Ordering::Release);
+            self.stop()
+        }
+    }
+    fn stopped(&self) -> String {
+        if self.focus_lost.load(Ordering::Acquire) {
+            LOST.into()
+        } else {
+            "已停止".into()
         }
     }
     pub fn state(&self) -> (u64, bool) {
@@ -117,11 +139,11 @@ struct WindowsOutput {
     control: Control,
     timer: OwnedHandle,
     start: Instant,
-    target: HWND,
+    target: Option<Session>,
     hold: bool,
 }
 impl WindowsOutput {
-    fn new(control: Control, hold: bool, target: HWND) -> Result<Self, String> {
+    fn new(control: Control, hold: bool, target: Option<Session>) -> Result<Self, String> {
         let timer = unsafe {
             handle(CreateWaitableTimerExW(
                 null(),
@@ -144,12 +166,42 @@ impl WindowsOutput {
             || pressed(123)
             || self.hold && !pressed(120)
         {
-            return Err("已停止".into());
+            return Err(self.control.stopped());
         }
-        if !self.target.is_null() && unsafe { GetForegroundWindow() } != self.target {
-            return Err("目标窗口已切换，回放已停止".into());
+        if let Some(t) = &self.target {
+            t.check()?
         }
         Ok(())
+    }
+    fn guarded_send(
+        &self,
+        input: INPUT,
+        is_mouse: bool,
+        destination: Option<POINT>,
+    ) -> Result<(), String> {
+        let target = self.target.as_ref().ok_or("尚未锁定目标窗口")?;
+        target.recipient(is_mouse, destination)?;
+        self.check()?;
+        send_input(input)
+    }
+    fn wait_interval(&self, ticks: i64, process: Option<HANDLE>) -> Result<(), String> {
+        let handles = [
+            self.control.cancel.as_raw_handle(),
+            self.timer.as_raw_handle(),
+            process.unwrap_or(std::ptr::null_mut()),
+        ];
+        let count = if process.is_some() { 3 } else { 2 };
+        unsafe {
+            if SetWaitableTimer(handles[1], &ticks, 0, None, null(), 0) == 0 {
+                return Err("启动计时器失败".into());
+            }
+            match WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) {
+                WAIT_OBJECT_0 => Err(self.control.stopped()),
+                1 => Ok(()),
+                2 => Err(EXITED.into()),
+                _ => Err("计时等待失败".into()),
+            }
+        }
     }
 }
 impl Output for WindowsOutput {
@@ -166,26 +218,14 @@ impl Output for WindowsOutput {
     }
     fn wait(&mut self, until: u64) -> Result<(), String> {
         let deadline = Duration::from_millis(until);
-        let handles = [
-            self.control.cancel.as_raw_handle(),
-            self.timer.as_raw_handle(),
-        ];
+        let process = self.target.as_ref().map(Session::process);
         loop {
             self.check()?;
             let Some(left) = deadline.checked_sub(self.start.elapsed()) else {
                 return Ok(());
             };
             let ticks = -((left.min(Duration::from_millis(16)).as_nanos() / 100).max(1) as i64);
-            unsafe {
-                if SetWaitableTimer(handles[1], &ticks, 0, None, null(), 0) == 0 {
-                    return Err("启动计时器失败".into());
-                }
-                match WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) {
-                    WAIT_OBJECT_0 => return Err("已停止".into()),
-                    1 => {}
-                    _ => return Err("计时等待失败".into()),
-                }
-            }
+            self.wait_interval(ticks, process)?;
         }
     }
     fn send(&mut self, s: Step) -> Result<(), String> {
@@ -193,33 +233,53 @@ impl Output for WindowsOutput {
             let metric = |i| unsafe { GetSystemMetrics(i) };
             let dx = normalize(s.x, metric(SM_XVIRTUALSCREEN), metric(SM_CXVIRTUALSCREEN))?;
             let dy = normalize(s.y, metric(SM_YVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN))?;
-            send_input(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx,
-                        dy,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        ..Default::default()
+            self.guarded_send(
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            dwFlags: MOUSEEVENTF_MOVE
+                                | MOUSEEVENTF_ABSOLUTE
+                                | MOUSEEVENTF_VIRTUALDESK,
+                            ..Default::default()
+                        },
                     },
                 },
-            })?;
+                true,
+                Some(POINT { x: s.x, y: s.y }),
+            )?;
         }
         if s.kind != Kind::Move {
-            send_input(input(s))?;
+            self.guarded_send(input(s), !s.kind.button() || mouse(s.code), None)?;
         }
         Ok(())
     }
+    fn release_key(&mut self, s: Step) -> Result<(), String> {
+        // Cleanup may outlive the target. Only release keys this run actually
+        // pressed, without moving the pointer or executing any remaining steps.
+        if s.kind != Kind::Up || s.at || !valid_key(s.code) {
+            return Err("无效的释放动作".into());
+        }
+        send_input(input(s))
+    }
 }
-pub fn run(plan: Plan, control: Control, hold: bool, target: Option<isize>) -> Result<(), String> {
-    let mut out = WindowsOutput::new(control, hold, target.unwrap_or_default() as HWND)?;
-    if target.is_none() {
+pub fn run(
+    plan: Plan,
+    control: Control,
+    hold: bool,
+    target: Option<Session>,
+    rule: Target,
+) -> Result<(), String> {
+    let mut out = WindowsOutput::new(control, hold, target)?;
+    if out.target.is_none() {
         out.wait(3000)?;
-        out.target = unsafe { GetForegroundWindow() };
+        let session = Session::lock(&rule)?;
+        out.control.watch(session.window());
+        out.target = Some(session);
     }
-    if out.target.is_null() || own_window(out.target) {
-        return Err("请切换到目标窗口后按 F9".into());
-    }
+    out.check()?;
     engine::execute(&plan, &mut out)
 }
 #[cfg(test)]
@@ -247,9 +307,38 @@ mod tests {
         }
     }
     #[test]
+    fn switch_back_does_not_resume_a_hold() {
+        let ctrl = Control::new().unwrap();
+        let mut out = WindowsOutput::new(ctrl.clone(), false, None).unwrap();
+        ctrl.foreground_changed(42); // countdown has no target
+        ctrl.watch(41);
+        ctrl.foreground_changed(41);
+        out.wait_interval(-10_000, None).unwrap();
+        ctrl.foreground_changed(42);
+        ctrl.foreground_changed(41);
+        assert_eq!(out.wait(u64::MAX).unwrap_err(), LOST);
+    }
+    #[test]
+    fn process_exit_interrupts_timer() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        let out = WindowsOutput::new(Control::new().unwrap(), false, None).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let result = out.wait_interval(-100_000_000, Some(child.as_raw_handle()));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(result.unwrap_err(), EXITED);
+    }
+    #[test]
     fn interrupt_timer() {
         let ctrl = Control::new().unwrap();
-        let mut out = WindowsOutput::new(ctrl.clone(), false, std::ptr::null_mut()).unwrap();
+        let mut out = WindowsOutput::new(ctrl.clone(), false, None).unwrap();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             ctrl.stop()

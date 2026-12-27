@@ -179,10 +179,43 @@ impl Step {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    #[default]
+    Any,
+    Program(String),
+    // Portable files preserve the restriction without disclosing local paths.
+    Rebind,
+}
+impl Target {
+    pub fn is_any(&self) -> bool {
+        matches!(self, Self::Any)
+    }
+    pub fn valid_path(path: &str) -> bool {
+        let p = Path::new(path);
+        p.is_absolute()
+            && p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && !path.chars().any(char::is_control)
+    }
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Any => "未指定",
+            Self::Rebind => "需重新指定",
+            Self::Program(path) => Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("路径无效"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Macro {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Target::is_any")]
+    pub target: Target,
     pub steps: Steps,
     pub mode: Mode,
     pub gap: u32,
@@ -205,6 +238,7 @@ impl Macro {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            target: Target::Any,
             steps: Steps::default(),
             mode: Mode::Once,
             gap: 100,
@@ -232,6 +266,7 @@ impl Macro {
     }
     pub(crate) fn valid(&self) -> bool {
         !self.name.trim().is_empty()
+            && !matches!(&self.target,Target::Program(p) if !Target::valid_path(p))
             && self.gap <= MAX_TIME
             && self.count <= 99_999
             && valid_key(self.rapid_key)

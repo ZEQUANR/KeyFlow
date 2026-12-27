@@ -1,9 +1,9 @@
-use crate::model::{Library, Macro, Store, err, read_config, write_json};
+use crate::model::{Library, Macro, Store, Target, err, read_config, write_json};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path};
 
 const FORMAT: &str = "KeyFlow";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Deserialize, Serialize)]
 struct Package<T> {
@@ -49,12 +49,23 @@ pub fn export(store: &Store, lib: &Library, path: &Path, all: bool) -> Result<us
     } else {
         std::slice::from_ref(lib.current())
     };
+    // Older readers must reject restricted packages instead of silently
+    // treating them as unrestricted. Ordinary exports remain v1-compatible.
+    let restricted = macros.iter().any(|m| !m.target.is_any());
+    let mut portable = std::borrow::Cow::Borrowed(macros);
+    if restricted {
+        for m in portable.to_mut() {
+            if !m.target.is_any() {
+                m.target = Target::Rebind;
+            }
+        }
+    }
     write_json(
         path,
         &Package {
             format: FORMAT.into(),
-            version: VERSION,
-            macros,
+            version: if restricted { VERSION } else { 1 },
+            macros: portable.as_ref(),
         },
     )?;
     Ok(macros.len())
@@ -73,7 +84,7 @@ fn decode(raw: &str) -> Result<Vec<Macro>, String> {
                 if package.format != FORMAT {
                     return Err("这不是键序导出的宏文件".into());
                 }
-                if package.version != VERSION {
+                if !(1..=VERSION).contains(&package.version) {
                     return Err(format!(
                         "不支持宏文件版本 {}，请检查键序版本",
                         package.version
@@ -122,6 +133,9 @@ impl Import {
             .collect();
         let mut renamed = 0;
         for m in &mut macros {
+            if !m.target.is_any() {
+                m.target = Target::Rebind;
+            }
             let key = m.name.to_lowercase();
             if let Some(mut next) = names.get(&key).copied() {
                 renamed += 1;
@@ -158,6 +172,9 @@ impl Import {
         }
         if self.renamed > 0 {
             lines.push(format!("\n{} 个重名宏已自动添加编号。", self.renamed));
+        }
+        if self.macros.iter().any(|m| !m.target.is_any()) {
+            lines.push("带程序限制的宏需重新指定目标才能运行。".into());
         }
         lines.push("\n导入后不会自动运行。请先核对按键和鼠标坐标。".into());
         lines.join("\n")
@@ -237,6 +254,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restricted_macros_keep_paths_local_and_require_rebinding() {
+        let dir = temp("restricted");
+        let (store, mut lib, _) = Store::load(&dir).unwrap();
+        let rule = Target::Program(r"C:\PrivateFolder\Game.exe".into());
+        lib.edit().target = rule.clone();
+        store.save(&lib).unwrap();
+        assert_eq!(Store::load(&dir).unwrap().1.current().target, rule);
+        let file = dir.join("shared.json");
+        for all in [false, true] {
+            export(&store, &lib, &file, all).unwrap();
+            let raw = fs::read_to_string(&file).unwrap();
+            assert!(!raw.contains("PrivateFolder") && !raw.contains("Game.exe"));
+            let package = serde_json::from_str::<Package<Vec<Macro>>>(&raw).unwrap();
+            assert_eq!(package.version, 2);
+            assert_eq!(package.macros[0].target, Target::Rebind);
+            if all {
+                assert_eq!(package.macros[1].target, Target::Any)
+            }
+            assert_eq!(
+                Import::read(&file, &lib).unwrap().macros[0].target,
+                Target::Rebind
+            );
+        }
+        assert_eq!(
+            Import::read(&store.path, &lib).unwrap().macros[0].target,
+            Target::Rebind
+        );
+        assert_eq!(lib.current().target, rule);
+    }
     #[test]
     fn all_append_and_reload() {
         let dir = temp("all");

@@ -9,6 +9,9 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 
 pub fn render(ui: &Editor, lib: &Library, index: i32) {
     let m = lib.current();
+    ui.set_target_label(m.target.label().into());
+    ui.set_restricted(!m.target.is_any());
+    ui.set_rebind(m.target == Target::Rebind);
     let p = Plan::new(m);
     ui.set_library(model(
         lib.items
@@ -114,6 +117,10 @@ pub fn render(ui: &Editor, lib: &Library, index: i32) {
             .collect(),
     ));
     select(ui, &p, m, index);
+    if ui.get_rebind() {
+        status(ui, target::REBIND, true);
+        return;
+    }
     ui.set_alert(p.error.is_some() && !steps.is_empty());
     ui.set_status(
         p.error
@@ -195,13 +202,47 @@ pub fn dialog(ui: &Editor, kind: &str, heading: &str, note: &str, ok: &str) {
     ui.set_warning("".into());
     ui.set_dialog(kind.into());
 }
+pub fn target_dialog(ui: &Editor, rule: &Target, paths: Vec<String>) {
+    ui.set_clear_target(false);
+    ui.set_program_path(if let Target::Program(path) = rule {
+        path.as_str().into()
+    } else {
+        Default::default()
+    });
+    ui.set_programs(model(
+        paths
+            .into_iter()
+            .map(|path| {
+                let app = Target::Program(path.clone());
+                Item {
+                    name: app.label().into(),
+                    detail: path.into(),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+    ));
+    dialog(
+        ui,
+        "target",
+        "指定目标程序",
+        "按完整路径匹配。切换窗口、最小化或程序退出时停止，切回后需手动重新启动。",
+        "保存设置",
+    );
+}
+pub fn close_target(ui: &Editor) {
+    ui.set_dialog("".into());
+    ui.set_programs(Default::default());
+    ui.set_program_path(Default::default());
+    ui.set_clear_target(false);
+}
 pub fn export_dialog(ui: &Editor) {
     ui.set_export_all(false);
     dialog(
         ui,
         "export",
         "导出宏",
-        "JSON 文件会保留按键、坐标、时长和执行设置，包括连发模式下保留的动作。分享前请检查是否包含敏感内容。",
+        "JSON 文件保留动作和执行设置，不包含目标程序路径。受限宏导入后需重新指定程序。分享前请检查敏感内容。",
         "选择保存位置",
     );
 }
@@ -276,6 +317,14 @@ pub fn previews(ui: &Editor) -> Result<(), String> {
     render(ui, &lib, -1);
     ui.set_saved("已保存到本机".into());
     shot(ui, "build/rust.png")?;
+    let demo = r"C:\Demo\Game.exe";
+    target_dialog(
+        ui,
+        &Target::Program(demo.into()),
+        vec![demo.into(), r"C:\Windows\System32\notepad.exe".into()],
+    );
+    shot(ui, "build/target-picker.png")?;
+    close_target(ui);
     export_dialog(ui);
     shot(ui, "build/export.png")?;
     let batch = crate::transfer::Import::read(std::path::Path::new("tests/legacy.xml"), &lib)?;

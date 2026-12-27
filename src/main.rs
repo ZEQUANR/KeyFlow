@@ -3,6 +3,7 @@ mod desktop;
 mod engine;
 mod model;
 mod output;
+mod target;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -168,10 +169,15 @@ impl State {
         Ok(())
     }
     fn play(&mut self, ui: &Editor, button: bool) -> Result<(), String> {
-        let target = (!button).then(desktop::foreground);
-        if target.is_some_and(|h| h == 0 || output::own_window(h as _)) {
-            return Err("请先切到目标窗口，再按 F9".into());
+        let rule = self.lib.current().target.clone();
+        if rule == Target::Rebind {
+            return Err(target::REBIND.into());
         }
+        let target = if button {
+            None
+        } else {
+            Some(target::Session::lock(&rule)?)
+        };
         self.commit(ui)?;
         self.persist(ui)?;
         let m = self.lib.current();
@@ -181,11 +187,14 @@ impl State {
         }
         let hold = m.hold_trigger && !button;
         let ctrl = Control::new()?;
+        if let Some(t) = &target {
+            ctrl.watch(t.window())
+        }
         let hooks = Hooks::install(false, Some((ctrl.clone(), hold)))?;
         let worker_ctrl = ctrl.clone();
         let worker = thread::Builder::new()
             .name("keyflow-play".into())
-            .spawn(move || output::run(plan, worker_ctrl, hold, target))
+            .spawn(move || output::run(plan, worker_ctrl, hold, target, rule))
             .map_err(err)?;
         self.playback = Some(Play {
             control: ctrl,
@@ -346,6 +355,25 @@ impl State {
     fn confirm(&mut self, ui: &Editor) -> Result<(), String> {
         let mut i = ui.get_selected();
         match ui.get_dialog().as_str() {
+            "target" => {
+                let path = ui.get_program_path();
+                let next = if ui.get_clear_target() {
+                    Target::Any
+                } else if Target::valid_path(&path) {
+                    Target::Program(path.into())
+                } else {
+                    return Err("请从列表选择程序或浏览 EXE 文件".into());
+                };
+                let old = std::mem::replace(&mut self.lib.edit().target, next);
+                if let Err(e) = self.store.save(&self.lib) {
+                    self.lib.edit().target = old;
+                    return Err(format!("未能保存，原设置保持不变。{e}"));
+                }
+                ui::close_target(ui);
+                ui::render(ui, &self.lib, i);
+                ui.set_saved("已保存到本机".into());
+                return Ok(());
+            }
             "export" => {
                 let all = ui.get_export_all();
                 let suggested = transfer::filename(&self.lib, all);
@@ -371,11 +399,13 @@ impl State {
                 ui.set_dialog("".into());
                 ui::render(ui, &self.lib, -1);
                 ui.set_saved("已保存到本机".into());
-                status(
-                    ui,
-                    format!("已导入 {count} 个宏，请核对动作后再运行"),
-                    false,
-                );
+                if !ui.get_rebind() {
+                    status(
+                        ui,
+                        format!("已导入 {count} 个宏，请核对动作后再运行"),
+                        false,
+                    );
+                }
                 return Ok(());
             }
             "new" | "rename" => {
@@ -479,6 +509,40 @@ impl State {
             return Ok(());
         }
         if !ui.get_dialog().is_empty() {
+            if ui.get_dialog() == "target" {
+                let path = match action {
+                    "cancel" => {
+                        ui::close_target(ui);
+                        return Ok(());
+                    }
+                    "confirm" => return self.confirm(ui),
+                    "program" => {
+                        ui.get_programs()
+                            .row_data(n as usize)
+                            .ok_or("请重新选择程序")?
+                            .detail
+                    }
+                    "browse" => {
+                        let Some(path) = self.desktop.program_file()? else {
+                            return Ok(());
+                        };
+                        let path = path
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|_| "无法识别文件路径")?;
+                        if !Target::valid_path(&path) {
+                            return Err("请选择 EXE 文件".into());
+                        }
+                        path.into()
+                    }
+                    "clear-target" if ui.get_restricted() => Default::default(),
+                    _ => return Ok(()),
+                };
+                ui.set_program_path(path);
+                ui.set_clear_target(action == "clear-target");
+                ui.set_warning("".into());
+                return Ok(());
+            }
             match action {
                 "cancel" => {
                     self.pending.clear();
@@ -518,10 +582,23 @@ impl State {
         if action == "params" {
             return self.commit(ui);
         }
+        if matches!(action, "run" | "hot-run") {
+            return self.play(ui, action == "run");
+        }
         self.commit(ui)?;
         let mut i = ui.get_selected();
         let m = self.lib.current();
         match action {
+            "target" => {
+                self.persist(ui)?;
+                let paths = if check_ui() {
+                    vec![r"C:\Demo\Game.exe".into()]
+                } else {
+                    target::running()
+                };
+                ui::target_dialog(ui, &self.lib.current().target, paths);
+                return Ok(());
+            }
             "export" => {
                 self.persist(ui)?;
                 ui::export_dialog(ui);
@@ -538,7 +615,6 @@ impl State {
                 return Ok(());
             }
             "record" => return self.record(ui),
-            "run" | "hot-run" => return self.play(ui, action == "run"),
             "help" => {
                 ui::dialog(
                     ui,
@@ -827,6 +903,14 @@ fn connect(
             ui.set_wait("200".into());
             action("confirm", 0);
             assert_eq!(ui.get_steps().row_count(), 4);
+            action("target", 0);
+            action("program", 0);
+            action("confirm", 0);
+            assert_eq!(ui.get_target_label(), "Game.exe");
+            action("target", 0);
+            action("clear-target", 0);
+            action("cancel", 0);
+            assert!(ui.get_restricted());
             action("export", 0);
             assert_eq!(ui.get_dialog(), "export");
             assert!(!ui.get_export_all());
@@ -840,6 +924,11 @@ fn connect(
             action("confirm", 0);
             assert_eq!(ui.get_library().row_count(), 4);
             assert_eq!(ui.get_title_text(), "三键蓄力 (2)");
+            assert!(ui.get_rebind());
+            action("run", 0);
+            assert_eq!(ui.get_status(), target::REBIND);
+            action("hot-run", 0);
+            assert_eq!(ui.get_status(), target::REBIND);
             assert_eq!(ui.get_steps().row_count(), 4);
             assert!(!ui.get_busy());
             action("new", 0);
@@ -849,6 +938,12 @@ fn connect(
             action("save", 0);
             let (_, lib, _) = Store::load(&dir).unwrap();
             assert_eq!(lib.current().name, "测试");
+            assert_eq!(
+                lib.items.list[0].target,
+                Target::Program(r"C:\Demo\Game.exe".into())
+            );
+            assert_eq!(lib.items.list[3].target, Target::Rebind);
+            assert_eq!(lib.current().target, Target::Any);
             assert_eq!(lib.items.list[0].steps.list[0].code, 87);
             assert_eq!(lib.items.list[0].steps.list[3].wait, 200);
             assert_eq!(lib.items.list[3].steps.list, lib.items.list[0].steps.list);
