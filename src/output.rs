@@ -253,7 +253,25 @@ impl WindowsOutput {
                     })
                     .map_err(|_| "未收到输入确认，系统拒绝释放，请手动按下并松开相关键")?;
                 }
-                Err(protection::UNCONFIRMED.into())
+                let action = if destination.is_some() {
+                    "鼠标定位"
+                } else if data.r#type == INPUT_KEYBOARD {
+                    if down.is_some() {
+                        "键盘按下"
+                    } else {
+                        "键盘松开"
+                    }
+                } else if unsafe { data.Anonymous.mi.dwFlags }
+                    & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)
+                    != 0
+                {
+                    "滚轮"
+                } else if down.is_some() {
+                    "鼠标按下"
+                } else {
+                    "鼠标松开"
+                };
+                Err(format!("{action} · {}", protection::UNCONFIRMED))
             }
         }
     }
@@ -390,7 +408,7 @@ mod tests {
                 assert_eq!(extra, tag);
                 assert!(crate::desktop::rejected_without_target(
                     ctrl.clone(),
-                    extra,
+                    extra as u32 as usize,
                     mouse(key)
                 ));
                 Ok(())

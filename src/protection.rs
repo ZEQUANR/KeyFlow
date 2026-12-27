@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-pub const UNCONFIRMED: &str = "未收到键鼠钩子确认，已停止回放。请检查游戏权限或按键冲突";
+pub const UNCONFIRMED: &str = "未收到钩子确认，已停止回放，未重试";
 
 // Check scheduled key state before playback and live modifier state during it.
 pub fn check_key(code: u16, held: impl Fn(u16) -> bool) -> Result<(), String> {
@@ -44,42 +44,44 @@ pub enum Failure {
 
 #[derive(Default)]
 struct Slot {
-    number: u32,
+    number: usize,
     pending: bool,
     result: Option<Result<(), String>>,
 }
 
-// A single playback worker issues at most one event at a time. Use a per-run
-// prefix and per-event sequence so late callbacks can't approve a later input.
+// A single worker issues at most one event at a time. Some low-level mouse
+// callbacks preserve only the low DWORD of dwExtraInfo, even on Windows x64.
+// Keep the entire per-run random start and sequence in a positive signed DWORD
+// so both zero- and sign-extending paths return the exact same tag.
 pub struct Gate {
-    prefix: usize,
+    base: usize,
     slot: Mutex<Slot>,
     ready: Condvar,
 }
 impl Gate {
     pub fn new() -> Self {
-        let id = RandomState::new().hash_one("KeyFlow") as u32;
+        let id = RandomState::new().hash_one("KeyFlow") as usize;
         Self {
-            prefix: (id.max(1) as usize) << 32,
+            base: 0x1000_0000 + (id & 0x3fff_ffff),
             slot: Mutex::default(),
             ready: Condvar::new(),
         }
     }
     // Sequence zero is reserved for release-only cleanup after a stop.
     pub fn cleanup_tag(&self) -> usize {
-        self.prefix
+        self.base
     }
 
     pub fn send(&self, inject: impl FnOnce(usize) -> Result<(), String>) -> Result<(), Failure> {
         let tag = {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            slot.number = slot
-                .number
-                .checked_add(1)
-                .ok_or_else(|| Failure::Denied("本次回放已达到输入上限".into()))?;
+            if self.base + slot.number >= i32::MAX as usize {
+                return Err(Failure::Denied("本次回放已达到输入上限".into()));
+            }
+            slot.number += 1;
             slot.pending = true;
             slot.result = None;
-            self.prefix | slot.number as usize
+            self.base + slot.number
         };
         // SendInput can synchronously call the UI thread. Never hold a lock here.
         let sent = inject(tag);
@@ -100,17 +102,25 @@ impl Gate {
 
     // Called only for injected events. Return true to consume this event.
     pub fn intercept(&self, tag: usize, verify: impl FnOnce() -> Result<(), String>) -> bool {
-        if tag >> 32 != self.prefix >> 32 || tag == self.cleanup_tag() {
+        if tag <= self.base || tag > i32::MAX as usize {
             return false;
         }
-        let matches = |s: &Slot| s.pending && s.number == tag as u32;
-        if !matches(&self.slot.lock().unwrap_or_else(|e| e.into_inner())) {
-            return true;
+        let number = tag - self.base;
+        {
+            let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            // Ignore unrelated injected input. Suppress a duplicate of the
+            // immediately preceding event, never credit it to the current one.
+            if slot.number != number {
+                return number + 1 == slot.number;
+            }
+            if !slot.pending {
+                return true;
+            }
         }
         let result = verify();
         let block = result.is_err();
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches(&slot) {
+        if !slot.pending || slot.number != number {
             return true;
         }
         slot.result = Some(result);
@@ -188,6 +198,35 @@ mod tests {
             button(VK_F4, Kind::Tap),
         ];
         assert!(Plan::new(&m).error.is_none());
+    }
+    #[test]
+    fn tags_round_trip_through_dword_callbacks_without_reuse() {
+        let gate = Gate::new();
+        let mut last = gate.cleanup_tag();
+        for _ in 0..65_538 {
+            gate.send(|tag| {
+                assert!(tag > last);
+                assert_eq!(tag, tag as u32 as usize);
+                assert_eq!(tag, tag as i32 as usize);
+                assert!(!gate.intercept(tag + 1, || panic!()));
+                assert!(!gate.intercept(tag as u32 as usize, || Ok(())));
+                last = tag;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    #[test]
+    fn tag_exhaustion_stops_before_the_next_injection() {
+        let gate = Gate::new();
+        gate.slot.lock().unwrap().number = i32::MAX as usize - gate.base - 1;
+        gate.send(|tag| {
+            assert_eq!(tag, i32::MAX as usize);
+            assert!(!gate.intercept(tag, || Ok(())));
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(gate.send(|_| panic!()), Err(Failure::Denied(_))));
     }
     #[test]
     fn only_matching_callbacks_authorize_inputs() {
