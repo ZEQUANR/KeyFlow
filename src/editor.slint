@@ -385,25 +385,20 @@ export component Editor inherits Window {
                     if root.restricted : Btn {width: 90px; label: "解除限制"; danger: true; flat: true; hit => {root.action("clear-target",0);}}
                     Btn {width: 106px; label: "浏览 EXE…"; hit => {root.action("browse",0);}}
                 }
-                if root.dialog == "target" : Rectangle {height: 180px; background: #f7f9fd; border-radius: 6px; clip: true;
+                if root.dialog == "target" : Rectangle {height: root.programs.length > 3 ? 192px : 144px; background: #f7f9fd; border-radius: 6px; clip: true;
                     if root.programs.length == 0 : Muted {text: "没有可列出的程序，请浏览选择 EXE 文件"; horizontal-alignment: center;}
                     apps := ListView {
                         for app[i] in root.programs : Rectangle {
-                            height: 60px; width: apps.width - 14px;
+                            height: 48px; width: apps.width - 14px;
                             background: root.program-path == app.path ? #e1eaff : hover.has-hover ? #eef2fb : transparent;
                             HorizontalLayout {padding-left: 12px; padding-right: 8px; spacing: 11px; padding-top: 8px; padding-bottom: 8px;
                                 Rectangle {width: 32px;
                                     if app.icon.width > 0 : Image {width: 32px; height: 32px; source: app.icon; image-fit: contain;}
                                     if app.icon.width == 0 : Mark {text: "\u{e737}"; color: #5572ba; font-size: 24px;}
                                 }
-                                VerticalLayout {
-                                    HorizontalLayout { spacing: 10px;
-                                        Label {text: app.name; font-size: 14px; font-weight: 600; horizontal-stretch: 1;}
-                                        if app.name != app.file : Muted {text: app.file; max-width: 195px; horizontal-alignment: right;}
-                                    }
-                                    Muted {text: app.path;}
-                                }
-                                if root.program-path == app.path : Mark {text: "\u{e73e}"; color: #2453d8; width: 18px;}
+                                Label {text: app.name; font-size: 14px; font-weight: 600; horizontal-stretch: 1;}
+                                if app.name != app.file : Muted {text: app.file; max-width: 195px; horizontal-alignment: right;}
+                                Mark {text: root.program-path == app.path ? "\u{e73e}" : ""; color: #2453d8; width: 18px;}
                             }
                             hover := TouchArea {mouse-cursor: pointer; clicked => {root.action("program",i);}}
                         }
