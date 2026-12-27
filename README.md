@@ -6,11 +6,15 @@
 
 ![Rust 版主界面](preview-rust.png)
 
-## 从旧版切换
+## 首次启动与配置迁移
 
-1. 先退出旧版键序，两个版本共用同一个单实例锁。旧版 [KeyFlow.exe](dist/KeyFlow.exe) 仍保留。
-2. 新版首次启动会在 `%LOCALAPPDATA%\KeyFlow` 中查找 `macros.json`。如果没有 JSON，但找到了旧版的 `macros.xml`，程序会导入已有宏并保存为 JSON。两份文件都不存在时，程序会建立三个可编辑的示例。
-3. 以后两个版本分别保存，修改不会互相同步。新版读取到损坏或不合法的配置时会提示错误，保留原文件。
+启动前请先退出正在运行的旧版键序。程序会在 `%LOCALAPPDATA%\KeyFlow` 中查找 `macros.json`。
+
+- 已有 JSON 时，直接加载已保存的宏。
+- 仅有旧版 `macros.xml` 时，自动导入并保存为 JSON，原 XML 保持不变。
+- 两份文件都不存在时，创建三个可编辑的示例。
+
+如果配置损坏或不合法，程序会提示错误并保留原文件。
 
 点窗口右上角的关闭按钮会先停止任务，再收至系统托盘。单击托盘图标恢复窗口，右键选择「停止并退出」可完全退出。也可用右侧面板底部的「退出键序」。如果系统不支持托盘，关闭窗口会直接退出。
 
@@ -70,7 +74,7 @@ F8、F9 在程序运行时作为全局快捷键注册。F12 在录制与执行�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-rust.ps1 -Test -Preview
 ```
 
-依赖已缓存时可加 `-Offline`。脚本按 Cargo.lock 构建，生成带静态 C 运行库的 `dist\KeyFlow-Rust.exe`。`-Test` 运行自动化测试，`-Preview` 输出 Slint 预览图。原有的 `build.ps1` 仍用于 C# 旧版。
+依赖已缓存时可加 `-Offline`。脚本按 Cargo.lock 构建，生成带静态 C 运行库的 `dist\KeyFlow-Rust.exe`。`-Test` 运行自动化测试，`-Preview` 输出 Slint 预览图。
 
 使用 `KeyFlow-Rust.exe --check-ui` 可在屏幕外启动一次界面自检。程序使用临时配置，检查动作排序、模式切换、添加动作、新建宏和文件重载，再自动退出。自检不录制或发送键鼠事件。
 
