@@ -1,0 +1,10 @@
+/build/
+/target/
+
+# Local macro libraries and their temporary files
+macros.json
+macros.json.tmp
+macros.xml
+macros.xml.tmp
+macros.xml.recovered*
+macros.xml.[0-9]*

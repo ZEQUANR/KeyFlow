@@ -1,0 +1,391 @@
+import { LineEdit, ComboBox, ListView, ScrollView, CheckBox } from "std-widgets.slint";
+
+export struct Item { name: string, detail: string, symbol: string }
+export struct Row { key: string, verb: string, coord: string, wait: string, hold: string, charged: bool }
+export struct Lane { name: string, start: float, size: float, label: string, index: int, charged: bool }
+
+component Label inherits Text {
+    font-size: 13px; color: #222e42; vertical-alignment: center;
+    overflow: elide;
+}
+component Muted inherits Label { color: #657186; font-size: 12px; }
+component Heading inherits Label {font-size: 15px; font-weight: 700;}
+component Rule inherits Rectangle {height: 1px; background: #e4e9f2;}
+component Mark inherits Label {font-family: "Segoe MDL2 Assets"; font-size: 16px; horizontal-alignment: center;}
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> flat;
+    in property <bool> glyph;
+    callback hit;
+    min-width: 30px; preferred-width: 82px; height: 34px; border-radius: 6px;
+    background: primary ? (danger ? #bf354a : #305ae1) : flat ? transparent : white;
+    border-width: flat || primary ? 0px : 1px; border-color: #d5ddea;
+    opacity: enabled ? 1 : 0.35;
+    Rectangle { border-radius: 6px; background: tap.pressed ? #1b365839 : tap.has-hover ? #456de518 : transparent; }
+    Label { text: root.label; horizontal-alignment: center; font-weight: root.primary ? 600 : 400;
+        font-family: root.glyph ? "Segoe MDL2 Assets" : "Microsoft YaHei UI";
+        font-size: root.glyph ? 15px : 13px;
+        color: root.primary ? white : root.danger ? #bd3545 : root.flat ? #465670 : #2850c8;
+    }
+    tap := TouchArea {enabled: root.enabled; mouse-cursor: pointer; clicked => {root.hit();}}
+}
+component Segments inherits Rectangle {
+    in property <[string]> names;
+    in property <int> value;
+    callback pick(int);
+    height: 36px; background: #eef2f8; border-radius: 7px;
+    HorizontalLayout {
+        padding: 3px;
+        for name[i] in root.names : Rectangle {
+            horizontal-stretch: 1; border-radius: 5px;
+            background: root.value == i ? white : hit.has-hover ? #e4eaff : transparent;
+            border-width: root.value == i ? 1px : 0px; border-color: #dce2ed;
+            Label { text: name; color: root.value == i ? #2150d2 : #56647a; horizontal-alignment: center; font-weight: root.value == i ? 700 : 400; }
+            hit := TouchArea { mouse-cursor: pointer; clicked => {root.pick(i);} }
+        }
+    }
+}
+component Toggle inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    callback change;
+    height: 25px;
+    Label {text: root.label; x: 0px; width: parent.width - 40px;}
+    Rectangle {x: parent.width - 35px; width: 35px; height: 20px; border-radius: 10px; background: root.checked ? #305ae1 : #a3adbd;
+        Rectangle {x: root.checked ? 18px : 3px; height: 14px; width: 14px; border-radius: 7px; background: white; animate x { duration: 100ms; } }
+    }
+    TouchArea { mouse-cursor: pointer; clicked => {root.change();} }
+}
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    height: 34px; spacing: 12px;
+    Label {width: 110px; text: root.label;}
+    LineEdit {text <=> root.value; font-family: "Microsoft YaHei UI";}
+}
+component NumberBox inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> unit: "ms";
+    in-out property <string> value;
+    callback commit();
+    height: 32px; spacing: 7px;
+    Label {text: root.label; horizontal-stretch: 1;}
+    LineEdit {width: 90px; text <=> root.value; input-type: number; font-size: 13px;
+        accepted => {root.commit();}
+        changed has-focus => {if (!self.has-focus) {root.commit();}}
+    }
+    Muted {width: 20px; text: root.unit;}
+}
+
+export component Banner inherits Window {
+    title: "键序 · 录制中"; no-frame: true; always-on-top: true;
+    background: #ac213b; width: 396px; height: 46px; default-font-family: "Microsoft YaHei UI";
+    in property <string> info;
+    callback end(bool);
+    HorizontalLayout { padding-top: 6px; padding-bottom: 6px; padding-left: 14px; padding-right: 7px; spacing: 7px;
+        Label { text: root.info; horizontal-stretch: 1; color: white; font-weight: 600; }
+        Btn { width: 58px; label: "丢弃"; danger: true; hit => {root.end(false);} }
+        Btn { width: 85px; label: "结束  F8"; danger: true; hit => {root.end(true);} }
+    }
+}
+
+export component Editor inherits Window {
+    title: "键序  ·  键鼠宏编辑器"; default-font-family: "Microsoft YaHei UI"; default-font-size: 13px;
+    background: white; preferred-width: 1060px; preferred-height: 674px; min-width: 920px; min-height: 540px;
+    in property <[Item]> library;
+    in property <[Row]> steps;
+    in property <[Lane]> lanes;
+    in property <[string]> ticks;
+    in property <int> current;
+    in property <int> selected: -1;
+    in property <string> title-text;
+    in property <string> summary;
+    in property <string> status;
+    in property <string> saved;
+    in property <bool> alert;
+    in property <bool> busy;
+    in property <bool> motion;
+    in property <int> mode;
+    in property <bool> charge;
+    in property <bool> latch;
+    in property <bool> held;
+    in property <string> charge-hint;
+    in property <string> rapid-key;
+    in-out property <string> charge-time;
+    in-out property <string> count;
+    in-out property <string> gap;
+    in-out property <string> rapid-time;
+    in property <string> dialog;
+    in property <string> heading;
+    in property <string> note;
+    in property <string> warning;
+    in property <string> confirm;
+    in property <bool> picking;
+    in property <bool> mouse-key;
+    in property <string> key-name;
+    in-out property <string> name;
+    in-out property <int> kind;
+    in-out property <bool> at;
+    in-out property <string> wait;
+    in-out property <string> hold;
+    in-out property <string> px;
+    in-out property <string> py;
+    in-out property <string> delta;
+    callback action(string,int);
+    private property <bool> rapid: mode == 2;
+    private property <bool> editing: dialog == "add" || dialog == "edit";
+    private property <bool> mouse-action: mouse-key || kind >= 3;
+    public function reveal(i: int) {
+        if (i >= 0) {
+            if (i * 48px + list.content-y < 0px) {list.content-y = -i * 48px;}
+            if ((i + 1) * 48px + list.content-y > list.height) {list.content-y = list.height - (i + 1) * 48px;}
+        } else {list.content-y = 0px;}
+        if (root.current * 62px + catalog.content-y < 0px) {catalog.content-y = -root.current * 62px;}
+        if ((root.current + 1) * 62px + catalog.content-y > catalog.height) {catalog.content-y = catalog.height - (root.current + 1) * 62px;}
+    }
+    public function unfocus(){focus.focus();}
+    focus := FocusScope {
+        key-pressed(e) => {
+            if (root.dialog == "" && !root.busy && root.selected >= 0) {
+                if (e.text == Key.Delete) {root.action("delete",0);return accept;}
+                if (e.text == Key.Return) {root.action("edit",0);return accept;}
+            }
+            return reject;
+        }
+    }
+    VerticalLayout {
+        HorizontalLayout {
+            Rectangle {
+                width: 192px; background: #f5f7fc;
+                VerticalLayout {
+                    padding: 14px; padding-top: 22px; padding-bottom: 18px; spacing: 12px;
+                    HorizontalLayout {height: 32px; spacing: 10px; padding-left: 4px;
+                        Rectangle { width: 32px; background: #305ae1; border-radius: 8px;
+                            Mark {text: "\u{e765}"; color: white; font-size: 21px;}
+                        }
+                        Heading {text: "键序"; font-size: 19px;}
+                        Btn { label: "\u{e897}"; glyph: true; flat: true; width: 32px; hit => {root.action("help",0);} }
+                    }
+                    Rectangle {height: 1px;}
+                    Btn {label: "＋  新建宏"; height: 37px; hit => {root.action("new",0);}}
+                    HorizontalLayout {padding-left: 8px; padding-right: 8px; height: 24px;
+                        Muted {text: "我的宏"; font-weight: 600;}
+                        Muted {text: root.library.length; horizontal-alignment: right;}
+                    }
+                    catalog := ListView {
+                        horizontal-scrollbar-policy: always-off;
+                        for m[i] in root.library : Rectangle {
+                            width: catalog.width; height: 62px;
+                            Rectangle {
+                                height: 59px; border-radius: 7px;
+                                background: root.current == i ? #e3ebff : ma.has-hover ? #eaf0fa : transparent;
+                                HorizontalLayout {padding: 9px; spacing: 9px;
+                                    Mark {width: 20px; text: m.symbol; font-size: 17px; color: root.current == i ? #264ed2 : #56647c;}
+                                    VerticalLayout {
+                                        Label {text: m.name; font-weight: 600; color: root.current == i ? #204dc9 : #26354b;}
+                                        Muted {text: m.detail;}
+                                    }
+                                }
+                                ma := TouchArea {mouse-cursor: pointer; clicked => {root.action("select",i);}}
+                            }
+                        }
+                    }
+                    Rule {}
+                    Muted {text: "全局快捷键"; height: 18px; font-weight: 600;}
+                    for name[i] in ["开始 / 结束录制","执行当前宏","紧急停止"] : HorizontalLayout {
+                        height: 23px;
+                        Muted {text: name;}
+                        Rectangle {width: 38px; border-color: #d6dce8; border-width: 1px; border-radius: 5px; background: white;
+                            Label {text: ["F8","F9","F12"][i]; font-family: "Consolas"; horizontal-alignment: center;}
+                        }
+                    }
+                }
+            }
+            Rectangle {width: 1px; background: #e5eaf3;}
+            VerticalLayout {
+                HorizontalLayout {height: 82px; padding-top: 22px; padding-bottom: 22px; padding-left: 24px; padding-right: 22px; spacing: 5px;
+                    Heading {text: root.title-text; font-size: 21px; max-width: 235px;}
+                    for icon[i] in ["\u{e70f}","\u{e8c8}","\u{e74d}"] : Btn {width: 30px; glyph: true; flat: true; label: icon;
+                        hit => {root.action(["rename","copy","remove"][i],0);}
+                    }
+                    Rectangle {horizontal-stretch: 1;}
+                    Btn {label: "●  录制   F8"; width: 110px; height: 38px; danger: true; hit => {root.action("record",0);}}
+                    Rectangle {width: 2px;}
+                    Btn {label: root.busy ? "■  停止  F12" : "运行    F9"; width: 118px; height: 38px; primary: true; danger: root.busy;
+                        hit => {root.action(root.busy ? "stop" : "run",0);}
+                    }
+                }
+                HorizontalLayout {
+                    VerticalLayout {
+                        padding-left: 23px; padding-right: 22px; padding-bottom: 15px;
+                        Rectangle {
+                            height: 165px; border-radius: 9px; border-width: 1px; border-color: #e2e9f6; background: #f6f8fe;
+                            VerticalLayout {
+                                padding: 15px; spacing: 8px;
+                                HorizontalLayout {height: 21px;
+                                    Label {text: "按键时序"; font-weight: 600;}
+                                    Muted {text: root.summary; horizontal-alignment: right;}
+                                }
+                                Rectangle {
+                                    if root.lanes.length == 0 : Muted {text: "添加按键后显示时序"; horizontal-alignment: center;}
+                                    if root.lanes.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        for lane in root.lanes : HorizontalLayout {
+                                            Label {width: 68px; text: lane.name; font-weight: 600; font-size: 12px;}
+                                            Rectangle {
+                                                Rectangle {height: min(parent.height,24px); background: #e9eef9; border-radius: 4px;
+                                                    for j in 5 : Rectangle {x: (parent.width - 1px) * j / 4; width: 1px; background: #d6e0f2;}
+                                                    block := Rectangle {
+                                                        width: min(parent.width,max(4px,parent.width * lane.size));
+                                                        x: min(parent.width - self.width,parent.width * lane.start);
+                                                        background: lane.charged ? #315ee9 : #8badfc; border-radius: 4px;
+                                                        border-width: root.selected == lane.index ? 1px : 0px; border-color: #123cb0;
+                                                        if block.width > 74px : Label {text: lane.label; color: lane.charged ? white : #1c396b; font-size: 11px; horizontal-alignment: center;}
+                                                        TouchArea {mouse-cursor: pointer; clicked => {root.action("row",lane.index);}}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Rectangle {height: 17px;
+                                            for tick[i] in root.ticks : Muted {
+                                                width: 60px; x: 38px + (parent.width - 68px) * i / 4 - (i == 4 ? 13px : 0px);
+                                                text: tick; horizontal-alignment: center; font-size: 11px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {height: 64px; padding-top: 15px; padding-bottom: 15px; spacing: 4px;
+                            Heading {text: "动作序列";}
+                            Muted {text: " " + root.steps.length; horizontal-stretch: 1;}
+                            for icon[i] in ["\u{e74a}","\u{e74b}","\u{e70f}","\u{e74d}"] : Btn {
+                                width: 30px; label: icon; flat: true; glyph: true;
+                                enabled: root.selected >= 0 && (!root.rapid || i == 2) && (i != 0 || root.selected > 0) && (i != 1 || root.selected + 1 < root.steps.length);
+                                hit => {root.action(["up","down","edit","delete"][i],0);}
+                            }
+                            Btn {width: 104px; label: root.rapid ? "更换按键" : "＋ 添加动作"; hit => {root.action("add",0);}}
+                        }
+                        Rectangle {height: 34px; background: #f5f7fb; border-radius: 6px;
+                            HorizontalLayout {padding-left: 11px; padding-right: 12px;
+                                Muted {width: 34px; text: "#";}
+                                Muted {width: 25%; text: "按键";}
+                                Muted {width: 20%; text: "动作";}
+                                Muted {width: 22%; text: "执行前等待";}
+                                Muted {text: "按住时长";}
+                            }
+                        }
+                        Rectangle {
+                        if root.steps.length == 0 : Muted {text: "添加一个动作，或按 F8 开始录制"; horizontal-alignment: center;}
+                        list := ListView {
+                            horizontal-scrollbar-policy: always-off;
+                            for s[i] in root.steps : Rectangle {
+                                width: list.width; height: 48px; border-radius: 6px;
+                                background: root.selected == i ? #e9efff : row-hit.has-hover ? #f5f8fe : transparent;
+                                HorizontalLayout {padding-left: 11px; padding-right: 12px;
+                                    Muted {width: 34px; text: i + 1; font-family: "Consolas";}
+                                    Rectangle {width: 25%;
+                                        Rectangle {x: 0px; height: 27px; width: min(parent.width - 6px,max(32px,key.preferred-width + 16px));
+                                            background: white; border-color: #ccd5e5; border-width: 1px; border-radius: 5px;
+                                            key := Label {text: s.key; font-weight: 600; horizontal-alignment: center;}
+                                        }
+                                    }
+                                    VerticalLayout {width: 20%; padding-top: s.coord == "" ? 0px : 6px; padding-bottom: s.coord == "" ? 0px : 6px;
+                                        Label {text: s.verb;}
+                                        if s.coord != "" : Muted {text: s.coord; font-size: 11px;}
+                                    }
+                                    Label {width: 22%; text: s.wait;}
+                                    Label {text: s.hold; color: s.charged ? #2453d8 : #36465d; font-weight: 600;}
+                                }
+                                row-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {focus.focus(); root.action("row",i);}
+                                    double-clicked => {root.action("row-edit",i);}
+                                }
+                            }
+                        }
+                    }}
+                    Rectangle {width: 1px; background: #e5eaf3;}
+                    settings := ScrollView {
+                        width: 238px; horizontal-scrollbar-policy: always-off;
+                        VerticalLayout {
+                            width: settings.width; padding-left: 19px; padding-right: 20px; padding-bottom: 21px; spacing: 11px;
+                            Heading {text: "执行设置"; height: 26px;}
+                            Label {text: "运行模式"; height: 20px;}
+                            Segments {names: ["单次","循环","连发"]; value: root.mode; pick(i) => {root.action("mode",i);}}
+                            if root.rapid : HorizontalLayout {height: 34px;
+                                Label {text: "连发按键";}
+                                Btn {width: 112px; label: root.rapid-key; hit => {root.action("add",0);}}
+                            }
+                            if root.rapid : NumberBox {label: "按住时长"; value <=> root.rapid-time; commit => {root.action("params",0);}}
+                            if root.mode != 0 : NumberBox {label: "重复次数"; value <=> root.count; unit: "次"; commit => {root.action("params",0);}}
+                            if root.mode != 0 : Muted {text: "填 0 持续重复，直到停止"; height: 18px;}
+                            if root.mode != 0 : NumberBox {label: "轮次间隔"; value <=> root.gap; commit => {root.action("params",0);}}
+                            if !root.rapid : Rule {}
+                            if !root.rapid : Toggle {label: "末键蓄力"; checked: root.charge; change => {root.action("charge",0);}}
+                            if root.charge && root.mode == 0 : Segments {names: ["定时松开","保持到停止"]; value: root.latch ? 1 : 0; pick(i) => {root.action("latch",i);}}
+                            if !root.rapid && root.charge && !root.latch : NumberBox {label: "蓄力时长"; value <=> root.charge-time; commit => {root.action("params",0);}}
+                            if !root.rapid && root.charge : Muted {text: root.charge-hint; wrap: word-wrap; overflow: clip; min-height: 21px;}
+                            Rule {}
+                            Label {text: "F9 触发方式"; height: 22px;}
+                            Segments {names: ["按下切换","按住执行"]; value: root.held ? 1 : 0; pick(i) => {root.action("trigger",i);}}
+                            Muted {text: root.held ? "按住 F9 执行，松开立即停止。" : "按 F9 开始，再按一次停止。"; height: 19px;}
+                            Rule {}
+                            Toggle {label: "录制鼠标移动"; checked: root.motion; change => {root.action("motion",0);}}
+                            Muted {text: "关闭时仍记录点击位置和拖拽。"; height: 19px;}
+                            Rule {}
+                            Btn {label: "退出键序"; flat: true; hit => {root.action("quit",0);}}
+                        }
+                    }
+                }
+            }
+        }
+        Rule {}
+        Rectangle {height: 38px; background: #fafbfe;
+            HorizontalLayout {padding-left: 18px; padding-right: 20px; spacing: 9px;
+                Rectangle { width: 8px; Rectangle {width: 8px; height: 8px; border-radius: 4px; background: root.alert ? #c33a52 : root.busy ? #2454d5 : #189169;} }
+                Muted {text: root.status; horizontal-stretch: 1; color: root.alert ? #b82d43 : #50627d;}
+                Muted {text: root.saved; horizontal-alignment: right;}
+            }
+        }
+    }
+    if root.dialog != "" : Rectangle {
+        background: #0b19374d;
+        TouchArea {}
+        Rectangle {
+            width: 414px; height: form.preferred-height; background: white; border-radius: 13px;
+            form := VerticalLayout {
+                padding: 24px; spacing: 13px;
+                Heading {text: root.heading; font-size: 18px; height: 28px;}
+                if root.note != "" : Label {text: root.note; wrap: word-wrap; overflow: clip;}
+                if root.dialog == "new" || root.dialog == "rename" : Field {label: "宏名称"; value <=> root.name;}
+                if root.editing : HorizontalLayout {height: 34px; spacing: 12px;
+                    Label {text: "动作类型"; width: 110px;}
+                    ComboBox { model: ["敲击 / 点击","按下","松开","移动鼠标","垂直滚轮","水平滚轮"]; current-index <=> root.kind; }
+                }
+                if (root.editing && root.kind < 3) || root.dialog == "rapid" : HorizontalLayout {
+                    height: 34px; spacing: 12px;
+                    Label {text: "按键"; width: 110px;}
+                    Btn {label: root.picking ? "按键盘或在框内点击鼠标" : root.key-name + "   ·   点击更换"; primary: root.picking; hit => {root.action("pick",0);}}
+                }
+                if root.editing : Field {label: "执行前等待 (ms)"; value <=> root.wait;}
+                if root.editing && root.kind == 0 : Field {label: "按住时长 (ms)"; value <=> root.hold;}
+                if root.editing && root.kind >= 4 : Field {label: "滚动量 (±120)"; value <=> root.delta;}
+                if root.editing && root.mouse-action && root.kind != 3 : CheckBox {text: "指定鼠标坐标"; checked <=> root.at;}
+                if root.editing && root.mouse-action && (root.kind == 3 || root.at) : HorizontalLayout {height: 34px; spacing: 9px;
+                    Label {text: "X";} LineEdit {width: 144px; text <=> root.px;}
+                    Label {text: "Y";} LineEdit {width: 144px; text <=> root.py;}
+                }
+                if root.warning != "" : Label {text: root.warning; wrap: word-wrap; overflow: clip; color: #ba3047;}
+                HorizontalLayout { height: 38px; spacing: 10px;
+                    Rectangle {horizontal-stretch: 1;}
+                    if root.dialog != "help" : Btn {width: 82px; label: "取消"; hit => {root.action("cancel",0);}}
+                    Btn {width: 123px; primary: true; danger: root.dialog == "remove"; label: root.confirm; hit => {root.action("confirm",0);}}
+                }
+            }
+        }
+    }
+}
