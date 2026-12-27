@@ -123,6 +123,7 @@ export component Editor inherits Window {
     in property <string> note;
     in property <string> warning;
     in property <string> confirm;
+    in-out property <bool> export-all;
     in property <bool> picking;
     in property <bool> mouse-key;
     in property <string> key-name;
@@ -171,6 +172,10 @@ export component Editor inherits Window {
                     }
                     Rectangle {height: 1px;}
                     Btn {label: "＋  新建宏"; height: 37px; hit => {root.action("new",0);}}
+                    HorizontalLayout {height: 34px; spacing: 8px;
+                        Btn {label: "导入宏"; enabled: !root.busy; hit => {root.action("import",0);}}
+                        Btn {label: "导出宏"; enabled: !root.busy; hit => {root.action("export",0);}}
+                    }
                     HorizontalLayout {padding-left: 8px; padding-right: 8px; height: 24px;
                         Muted {text: "我的宏"; font-weight: 600;}
                         Muted {text: root.library.length; horizontal-alignment: right;}
@@ -360,6 +365,14 @@ export component Editor inherits Window {
             form := VerticalLayout {
                 padding: 24px; spacing: 13px;
                 Heading {text: root.heading; font-size: 18px; height: 28px;}
+                if root.dialog == "export" : Segments {
+                    names: ["当前宏", "全部宏"]; value: root.export-all ? 1 : 0;
+                    pick(i) => {root.export-all = i == 1;}
+                }
+                if root.dialog == "export" : Label {
+                    text: root.export-all ? "将导出列表中的 " + root.library.length + " 个宏" : "将导出「" + root.title-text + "」";
+                    height: 24px; font-weight: 600;
+                }
                 if root.note != "" : Label {text: root.note; wrap: word-wrap; overflow: clip;}
                 if root.dialog == "new" || root.dialog == "rename" : Field {label: "宏名称"; value <=> root.name;}
                 if root.editing : HorizontalLayout {height: 34px; spacing: 12px;

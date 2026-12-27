@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -12,6 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 pub const MAX_STEPS: usize = 20_000;
 pub const RECORD_LIMIT: usize = 19_500;
 pub const MAX_TIME: u32 = 600_000;
+const MAX_FILE: usize = 64 * 1024 * 1024;
 pub const RESERVED: [u16; 3] = [119, 120, 123];
 pub fn mouse(k: u16) -> bool {
     matches!(k, 1 | 2 | 4 | 5 | 6)
@@ -229,7 +230,7 @@ impl Macro {
             self.steps.list.as_slice().into()
         }
     }
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         !self.name.trim().is_empty()
             && self.gap <= MAX_TIME
             && self.count <= 99_999
@@ -310,10 +311,7 @@ impl Store {
         let mut lib = if !src.try_exists().map_err(err)? {
             Library::examples()
         } else {
-            if src.metadata().map_err(err)?.len() > 64 * 1024 * 1024 {
-                return Err("配置文件超过 64 MB".into());
-            }
-            let raw = fs::read_to_string(src).map_err(err)?;
+            let raw = read_config(src)?;
             let data = raw.trim_start_matches('\u{feff}');
             if legacy {
                 quick_xml::de::from_str(data).map_err(err)?
@@ -336,32 +334,64 @@ impl Store {
         Ok((store, lib, status.into()))
     }
     pub fn save(&self, lib: &Library) -> Result<(), String> {
-        let json = serde_json::to_vec(lib).map_err(err)?;
-        if json.len() > 64 * 1024 * 1024 {
-            return Err("宏库已满".into());
-        }
-        let temp = self.path.with_extension("json.tmp");
         fs::create_dir_all(self.path.parent().ok_or("无效目录")?).map_err(err)?;
-        let mut out = fs::File::create(&temp).map_err(err)?;
-        out.write_all(&json).map_err(err)?;
-        out.sync_all().map_err(err)?;
-        drop(out);
-        fn wide(p: &Path) -> Vec<u16> {
-            p.as_os_str().encode_wide().chain([0]).collect()
-        }
-        // Both paths are in the same directory. Keep the last good file on failure.
+        write_json(&self.path, lib)
+    }
+}
+pub fn read_config(path: &Path) -> Result<String, String> {
+    let f = fs::File::open(path).map_err(err)?;
+    let meta = f.metadata().map_err(err)?;
+    if !meta.is_file() {
+        return Err("请选择一个宏文件".into());
+    }
+    if meta.len() > MAX_FILE as u64 {
+        return Err("文件超过 64 MiB".into());
+    }
+    let mut text = String::new();
+    f.take(MAX_FILE as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(err)?;
+    if text.len() > MAX_FILE {
+        return Err("文件超过 64 MiB".into());
+    }
+    Ok(text)
+}
+
+// Export destinations can be shared directories. Never truncate an existing
+// sibling file, and only replace the destination after the full write succeeds.
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let json = serde_json::to_vec(value).map_err(err)?;
+    if json.len() > MAX_FILE {
+        return Err("宏文件不能超过 64 MiB".into());
+    }
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err)?
+        .as_nanos();
+    let temp = path.with_file_name(format!(".keyflow-{}-{id}.tmp", std::process::id()));
+    let mut out = fs::File::create_new(&temp).map_err(err)?;
+    let write = out.write_all(&json).and_then(|_| out.sync_all());
+    drop(out);
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain([0]).collect()
+    }
+    let result = write.and_then(|_| {
         if unsafe {
             MoveFileExW(
                 wide(&temp).as_ptr(),
-                wide(&self.path).as_ptr(),
+                wide(path).as_ptr(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         } == 0
         {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
+    result.map_err(err)
 }
 pub fn err(e: impl std::fmt::Display) -> String {
     e.to_string()

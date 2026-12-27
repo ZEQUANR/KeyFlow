@@ -5,6 +5,7 @@ mod model;
 mod output;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod ui;
 slint::include_modules!();
 use crate::{
@@ -38,6 +39,7 @@ struct State {
     consent: bool,
     quitting: bool,
     pending: Vec<Step>,
+    incoming: Option<transfer::Import>,
     draft: Step,
     start: Instant,
     ticker: Timer,
@@ -335,9 +337,47 @@ impl State {
         }
         slint::quit_event_loop().map_err(err)
     }
+    fn choose_macro_file(&self, suggested: Option<&str>) -> Result<Option<PathBuf>, String> {
+        if check_ui() {
+            return Ok(Some(self.store.path.with_file_name("roundtrip.json")));
+        }
+        self.desktop.macro_file(suggested)
+    }
     fn confirm(&mut self, ui: &Editor) -> Result<(), String> {
         let mut i = ui.get_selected();
         match ui.get_dialog().as_str() {
+            "export" => {
+                let all = ui.get_export_all();
+                let suggested = transfer::filename(&self.lib, all);
+                let Some(path) = self.choose_macro_file(Some(&suggested))? else {
+                    return Ok(());
+                };
+                let count = transfer::export(&self.store, &self.lib, &path, all)?;
+                ui.set_dialog("".into());
+                status(
+                    ui,
+                    format!("已导出 {count} 个宏到 {}", path.display()),
+                    false,
+                );
+                return Ok(());
+            }
+            "import" => {
+                let count = self
+                    .incoming
+                    .as_mut()
+                    .ok_or("请重新选择宏文件")?
+                    .apply(&self.store, &mut self.lib)?;
+                self.incoming = None;
+                ui.set_dialog("".into());
+                ui::render(ui, &self.lib, -1);
+                ui.set_saved("已保存到本机".into());
+                status(
+                    ui,
+                    format!("已导入 {count} 个宏，请核对动作后再运行"),
+                    false,
+                );
+                return Ok(());
+            }
             "new" | "rename" => {
                 let name = ui.get_name();
                 let name = name.trim();
@@ -442,6 +482,7 @@ impl State {
             match action {
                 "cancel" => {
                     self.pending.clear();
+                    self.incoming = None;
                     desktop::picker(false);
                     ui.set_picking(false);
                     ui.set_dialog("".into());
@@ -481,6 +522,21 @@ impl State {
         let mut i = ui.get_selected();
         let m = self.lib.current();
         match action {
+            "export" => {
+                self.persist(ui)?;
+                ui::export_dialog(ui);
+                return Ok(());
+            }
+            "import" => {
+                self.persist(ui)?;
+                let Some(path) = self.choose_macro_file(None)? else {
+                    return Ok(());
+                };
+                let batch = transfer::Import::read(&path, &self.lib)?;
+                ui::dialog(ui, "import", "确认导入", &batch.summary(), "导入宏");
+                self.incoming = Some(batch);
+                return Ok(());
+            }
             "record" => return self.record(ui),
             "run" | "hot-run" => return self.play(ui, action == "run"),
             "help" => {
@@ -731,6 +787,7 @@ fn connect(
         consent: false,
         quitting: false,
         pending: vec![],
+        incoming: None,
         draft: Step::tap(65, 60, 0),
         start: Instant::now(),
         ticker: Timer::default(),
@@ -770,6 +827,21 @@ fn connect(
             ui.set_wait("200".into());
             action("confirm", 0);
             assert_eq!(ui.get_steps().row_count(), 4);
+            action("export", 0);
+            assert_eq!(ui.get_dialog(), "export");
+            assert!(!ui.get_export_all());
+            action("confirm", 0);
+            assert!(dir.join("roundtrip.json").exists());
+            action("import", 0);
+            assert_eq!(ui.get_dialog(), "import");
+            action("cancel", 0);
+            assert_eq!(ui.get_library().row_count(), 3);
+            action("import", 0);
+            action("confirm", 0);
+            assert_eq!(ui.get_library().row_count(), 4);
+            assert_eq!(ui.get_title_text(), "三键蓄力 (2)");
+            assert_eq!(ui.get_steps().row_count(), 4);
+            assert!(!ui.get_busy());
             action("new", 0);
             ui.set_name("测试".into());
             action("confirm", 0);
@@ -779,6 +851,8 @@ fn connect(
             assert_eq!(lib.current().name, "测试");
             assert_eq!(lib.items.list[0].steps.list[0].code, 87);
             assert_eq!(lib.items.list[0].steps.list[3].wait, 200);
+            assert_eq!(lib.items.list[3].steps.list, lib.items.list[0].steps.list);
+            let _ = std::fs::remove_file(dir.join("roundtrip.json"));
             let _ = std::fs::remove_file(dir.join("macros.json"));
             let _ = std::fs::remove_dir(dir);
             action("quit", 0);

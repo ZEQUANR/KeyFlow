@@ -6,6 +6,9 @@ use crate::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr::{null, null_mut},
     time::Instant,
 };
@@ -13,7 +16,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::*},
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -250,6 +253,9 @@ unsafe extern "system" fn subclass(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if matches!(msg, WM_HOTKEY | TRAY) && unsafe { IsWindowEnabled(h) } == 0 {
+        return 0;
+    }
     if PICK.get() {
         if let Some(k) = pick_code(msg, w, l) {
             picker(false);
@@ -354,6 +360,61 @@ pub struct Desktop {
     pub keys: [bool; 2],
 }
 impl Desktop {
+    pub fn macro_file(&self, suggested: Option<&str>) -> Result<Option<PathBuf>, String> {
+        let mut file = vec![0u16; 32768];
+        let saving = suggested.is_some();
+        if let Some(name) = suggested {
+            for (unit, c) in file.iter_mut().zip(name.encode_utf16()) {
+                *unit = c
+            }
+        }
+        let mut picker = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as u32,
+            nFilterIndex: 1,
+            lpstrTitle: if saving {
+                w!("导出键序宏")
+            } else {
+                w!("导入键序宏")
+            },
+            lpstrDefExt: w!("json"),
+            lpstrFilter: if saving {
+                w!("键序宏文件 (*.json)\0*.json\0")
+            } else {
+                w!("键序宏文件 (*.json;*.xml)\0*.json;*.xml\0")
+            },
+            Flags: OFN_EXPLORER
+                | OFN_NOCHANGEDIR
+                | OFN_HIDEREADONLY
+                | OFN_PATHMUSTEXIST
+                | OFN_DONTADDTORECENT
+                | if saving {
+                    OFN_OVERWRITEPROMPT
+                } else {
+                    OFN_FILEMUSTEXIST
+                },
+            ..Default::default()
+        };
+        // The common dialog is modal. Its file buffer stays live until it returns.
+        let ok = unsafe {
+            if saving {
+                GetSaveFileNameW(&mut picker)
+            } else {
+                GetOpenFileNameW(&mut picker)
+            }
+        };
+        if ok == 0 {
+            let code = unsafe { CommDlgExtendedError() };
+            if code == 0 {
+                return Ok(None);
+            }
+            return Err(format!("无法打开文件选择窗口（{code:#x}）"));
+        }
+        let len = file.iter().position(|&u| u == 0).ok_or("文件路径过长")?;
+        Ok(Some(OsString::from_wide(&file[..len]).into()))
+    }
     fn icon(&self) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,

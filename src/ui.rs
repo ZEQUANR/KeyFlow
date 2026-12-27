@@ -195,6 +195,16 @@ pub fn dialog(ui: &Editor, kind: &str, heading: &str, note: &str, ok: &str) {
     ui.set_warning("".into());
     ui.set_dialog(kind.into());
 }
+pub fn export_dialog(ui: &Editor) {
+    ui.set_export_all(false);
+    dialog(
+        ui,
+        "export",
+        "导出宏",
+        "JSON 文件会保留按键、坐标、时长和执行设置，包括连发模式下保留的动作。分享前请检查是否包含敏感内容。",
+        "选择保存位置",
+    );
+}
 pub fn edit_step(ui: &Editor, s: Step, how: &str) {
     ui.set_kind(s.kind as i32);
     ui.set_at(s.at);
@@ -266,6 +276,11 @@ pub fn previews(ui: &Editor) -> Result<(), String> {
     render(ui, &lib, -1);
     ui.set_saved("已保存到本机".into());
     shot(ui, "build/rust.png")?;
+    export_dialog(ui);
+    shot(ui, "build/export.png")?;
+    let batch = crate::transfer::Import::read(std::path::Path::new("tests/legacy.xml"), &lib)?;
+    dialog(ui, "import", "确认导入", &batch.summary(), "导入宏");
+    shot(ui, "build/import.png")?;
     edit_step(ui, Step::tap(1, 30, 0), "edit");
     shot(ui, "build/dialog.png")?;
     ui.set_dialog("".into());
