@@ -329,7 +329,7 @@ export component Editor inherits Window {
                                 Label {text: "目标程序"; width: 63px;}
                                 Btn {label: root.restricted ? root.target-label : "选择程序…"; danger: root.rebind; enabled: !root.busy; hit => {root.action("target",0);}}
                             }
-                            Muted {height: 18px; text: root.rebind ? "请重新指定程序后再运行" : root.restricted ? "仅限此程序，失焦或退出即停止" : "未指定，仅锁定启动时的窗口";
+                            Muted {height: 18px; text: root.rebind ? "请重新指定程序后再运行" : root.restricted ? "游戏增强保护已开启 · 失焦即停" : "指定游戏后自动开启增强保护";
                                 color: root.rebind ? #b82d43 : root.restricted ? #14765c : #657186;}
                             Rule {}
                             Label {text: "运行模式"; height: 20px;}

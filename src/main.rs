@@ -3,6 +3,7 @@ mod desktop;
 mod engine;
 mod model;
 mod output;
+mod protection;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -186,15 +187,15 @@ impl State {
             return Err(e);
         }
         let hold = m.hold_trigger && !button;
-        let ctrl = Control::new()?;
-        if let Some(t) = &target {
-            ctrl.watch(t.window())
+        let ctrl = Control::new(!rule.is_any())?;
+        if let Some(t) = target {
+            ctrl.watch(t)?
         }
         let hooks = Hooks::install(false, Some((ctrl.clone(), hold)))?;
         let worker_ctrl = ctrl.clone();
         let worker = thread::Builder::new()
             .name("keyflow-play".into())
-            .spawn(move || output::run(plan, worker_ctrl, hold, target, rule))
+            .spawn(move || output::run(plan, worker_ctrl, hold, rule))
             .map_err(err)?;
         self.playback = Some(Play {
             control: ctrl,
@@ -907,6 +908,8 @@ fn connect(
             action("program", 0);
             action("confirm", 0);
             assert_eq!(ui.get_target_label(), "Game.exe");
+            // Test installation on the UI thread without playing a macro.
+            drop(Hooks::install(false, Some((Control::new(true).unwrap(), false))).unwrap());
             action("target", 0);
             action("clear-target", 0);
             action("cancel", 0);

@@ -188,6 +188,9 @@ impl Plan {
             }
         }
         p.events.sort_by_key(|e| e.time);
+        if !m.target.is_any() && p.error.is_none() {
+            p.error = crate::protection::check_sequence(&p.events).err();
+        }
         p.length = p.events.last().map_or(0, |e| e.time);
         if p.latch
             && let Some(b) = p.bars.last_mut()

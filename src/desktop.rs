@@ -73,7 +73,15 @@ fn mouse_key(msg: u32, data: u32) -> Option<u16> {
 unsafe extern "system" fn key_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n == HC_ACTION as i32 {
         let key = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
-        if key.flags & LLKHF_INJECTED == 0 {
+        if key.flags & LLKHF_INJECTED != 0 {
+            let down = (key.flags & LLKHF_UP == 0).then_some(key.vkCode as u16);
+            if PLAY.with_borrow(|p| {
+                p.as_ref()
+                    .is_some_and(|(ctrl, _)| ctrl.intercept(key.dwExtraInfo, None, down))
+            }) {
+                return 1;
+            }
+        } else {
             let up = key.flags & LLKHF_UP != 0;
             let code = key.vkCode as u16;
             if code == 123 {
@@ -121,7 +129,16 @@ unsafe extern "system" fn key_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 unsafe extern "system" fn mouse_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n == HC_ACTION as i32 {
         let m = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
-        if m.flags & LLMHF_INJECTED == 0 && !own_window(unsafe { WindowFromPoint(m.pt) }) {
+        if m.flags & LLMHF_INJECTED != 0 {
+            if PLAY.with_borrow(|p| {
+                p.as_ref()
+                    .is_some_and(|(ctrl, _)| ctrl.intercept(m.dwExtraInfo, Some(m.pt), None))
+            }) {
+                return 1;
+            }
+        } else if RECORD.with_borrow(|r| r.is_some())
+            && !own_window(unsafe { WindowFromPoint(m.pt) })
+        {
             let mut s = Step {
                 x: m.pt.x,
                 y: m.pt.y,
@@ -159,6 +176,42 @@ unsafe extern "system" fn mouse_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(null_mut(), n, w, l) }
 }
 
+// Exercise the real callbacks with synthetic records only, without SendInput.
+#[cfg(test)]
+pub fn rejected_without_target(control: Control, tag: usize, mouse: bool) -> bool {
+    PLAY.replace(Some((control, false)));
+    let blocked = if mouse {
+        let m = MSLLHOOKSTRUCT {
+            dwExtraInfo: tag,
+            flags: LLMHF_INJECTED,
+            ..Default::default()
+        };
+        unsafe {
+            mouse_hook(
+                HC_ACTION as i32,
+                WM_LBUTTONDOWN as usize,
+                (&m as *const _) as isize,
+            )
+        }
+    } else {
+        let k = KBDLLHOOKSTRUCT {
+            dwExtraInfo: tag,
+            flags: LLKHF_INJECTED,
+            vkCode: 65,
+            ..Default::default()
+        };
+        unsafe {
+            key_hook(
+                HC_ACTION as i32,
+                WM_KEYDOWN as usize,
+                (&k as *const _) as isize,
+            )
+        }
+    };
+    PLAY.take();
+    blocked == 1
+}
+
 unsafe extern "system" fn foreground_event(
     _: HWINEVENTHOOK,
     _: u32,
@@ -191,11 +244,13 @@ impl Hooks {
             if h.key.is_null() {
                 return Err("无法安装快捷键钩子".into());
             }
-            if play.is_none() {
+            if play.as_ref().is_none_or(|(ctrl, _)| ctrl.enhanced()) {
                 h.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
                 if h.mouse.is_null() {
-                    return Err("无法启动鼠标录制".into());
+                    return Err("无法安装鼠标钩子，已取消操作".into());
                 }
+            }
+            if play.is_none() {
                 let mut cap = Capture::default();
                 cap.motion = motion;
                 RECORD.replace(Some((cap, Instant::now())));

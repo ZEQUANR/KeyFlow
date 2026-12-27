@@ -1,14 +1,15 @@
 use crate::{
     engine::{self, Output, Plan},
     model::*,
+    protection::{self, Failure, Gate},
     target::{EXITED, LOST, Session},
 };
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -29,15 +30,17 @@ fn handle(h: HANDLE) -> Result<OwnedHandle, String> {
 pub struct Control {
     cancel: Arc<OwnedHandle>,
     progress: Arc<AtomicU64>,
-    watched: Arc<AtomicIsize>,
+    target: Arc<OnceLock<Session>>,
+    gate: Option<Arc<Gate>>,
     focus_lost: Arc<AtomicBool>,
 }
 impl Control {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(enhanced: bool) -> Result<Self, String> {
         Ok(Self {
             cancel: Arc::new(handle(unsafe { CreateEventW(null(), 1, 0, null()) })?),
             progress: Arc::default(),
-            watched: Arc::default(),
+            target: Arc::default(),
+            gate: enhanced.then(|| Arc::new(Gate::new())),
             focus_lost: Arc::default(),
         })
     }
@@ -46,12 +49,46 @@ impl Control {
             SetEvent(self.cancel.as_raw_handle());
         }
     }
-    pub fn watch(&self, window: isize) {
-        self.watched.store(window, Ordering::Release)
+    pub fn watch(&self, session: Session) -> Result<(), String> {
+        self.target
+            .set(session)
+            .map_err(|_| "禁止切换回放目标".into())
+    }
+    pub fn enhanced(&self) -> bool {
+        self.gate.is_some()
+    }
+    fn cancelled(&self) -> bool {
+        unsafe { WaitForSingleObject(self.cancel.as_raw_handle(), 0) != WAIT_TIMEOUT }
+    }
+    pub fn intercept(&self, tag: usize, point: Option<POINT>, down: Option<u16>) -> bool {
+        let Some(gate) = &self.gate else { return false };
+        let block = gate.intercept(tag, || {
+            if self.cancelled() {
+                return Err(self.stopped());
+            }
+            if let Some(key) = down {
+                live_key(key)?;
+            }
+            let target = self.target.get().ok_or("尚未锁定目标窗口")?;
+            target.recipient(point.is_some(), point)?;
+            target.check()?;
+            if self.cancelled() {
+                return Err(self.stopped());
+            }
+            Ok(())
+        });
+        if block {
+            self.stop()
+        }
+        block
     }
     pub fn foreground_changed(&self, window: isize) {
-        let watched = self.watched.load(Ordering::Acquire);
-        if watched != 0 && watched != window {
+        if let Some(session) = self.target.get() {
+            self.compare_window(session.window(), window)
+        }
+    }
+    fn compare_window(&self, watched: isize, window: isize) {
+        if watched != window {
             self.focus_lost.store(true, Ordering::Release);
             self.stop()
         }
@@ -77,6 +114,9 @@ pub fn own_window(hwnd: HWND) -> bool {
 }
 pub fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
+}
+fn live_key(code: u16) -> Result<(), String> {
+    protection::check_key(code, |key| pressed(key.into()))
 }
 pub fn normalize(v: i32, origin: i32, size: i32) -> Result<i32, String> {
     let d = v as i64 - origin as i64;
@@ -128,6 +168,14 @@ fn input(s: Step) -> INPUT {
         },
     }
 }
+fn tagged(mut data: INPUT, tag: usize) -> INPUT {
+    if data.r#type == INPUT_KEYBOARD {
+        data.Anonymous.ki.dwExtraInfo = tag;
+    } else {
+        data.Anonymous.mi.dwExtraInfo = tag;
+    }
+    data
+}
 fn send_input(data: INPUT) -> Result<(), String> {
     if unsafe { SendInput(1, &data, size_of::<INPUT>() as i32) } == 1 {
         Ok(())
@@ -139,11 +187,10 @@ struct WindowsOutput {
     control: Control,
     timer: OwnedHandle,
     start: Instant,
-    target: Option<Session>,
     hold: bool,
 }
 impl WindowsOutput {
-    fn new(control: Control, hold: bool, target: Option<Session>) -> Result<Self, String> {
+    fn new(control: Control, hold: bool) -> Result<Self, String> {
         let timer = unsafe {
             handle(CreateWaitableTimerExW(
                 null(),
@@ -157,32 +204,58 @@ impl WindowsOutput {
             control,
             timer,
             start: Instant::now(),
-            target,
             hold,
         })
     }
     fn check(&self) -> Result<(), String> {
-        if unsafe { WaitForSingleObject(self.control.cancel.as_raw_handle(), 0) } == WAIT_OBJECT_0
-            || pressed(123)
-            || self.hold && !pressed(120)
-        {
+        if self.control.cancelled() || pressed(123) || self.hold && !pressed(120) {
             return Err(self.control.stopped());
         }
-        if let Some(t) = &self.target {
+        if let Some(t) = self.control.target.get() {
             t.check()?
         }
         Ok(())
     }
     fn guarded_send(
-        &self,
-        input: INPUT,
-        is_mouse: bool,
+        &mut self,
+        data: INPUT,
+        down: Option<Step>,
         destination: Option<POINT>,
     ) -> Result<(), String> {
-        let target = self.target.as_ref().ok_or("尚未锁定目标窗口")?;
-        target.recipient(is_mouse, destination)?;
-        self.check()?;
-        send_input(input)
+        let target = self.control.target.get().ok_or("尚未锁定目标窗口")?;
+        let verify = || {
+            target.recipient(data.r#type == INPUT_MOUSE, destination)?;
+            self.check()
+        };
+        let Some(gate) = &self.control.gate else {
+            verify()?;
+            return send_input(data);
+        };
+        let result = gate.send(|tag| {
+            if let Some(s) = down
+                && data.r#type == INPUT_KEYBOARD
+            {
+                live_key(s.code)?;
+            }
+            verify()?;
+            send_input(tagged(data, tag))
+        });
+        match result {
+            Ok(()) => Ok(()),
+            Err(Failure::Denied(e)) => Err(e),
+            Err(Failure::Unconfirmed) => {
+                self.control.stop();
+                if let Some(s) = down {
+                    self.release_key(Step {
+                        kind: Kind::Up,
+                        at: false,
+                        ..s
+                    })
+                    .map_err(|_| "未收到输入确认，系统拒绝释放，请手动按下并松开相关键")?;
+                }
+                Err(protection::UNCONFIRMED.into())
+            }
+        }
     }
     fn wait_interval(&self, ticks: i64, process: Option<HANDLE>) -> Result<(), String> {
         let handles = [
@@ -218,7 +291,7 @@ impl Output for WindowsOutput {
     }
     fn wait(&mut self, until: u64) -> Result<(), String> {
         let deadline = Duration::from_millis(until);
-        let process = self.target.as_ref().map(Session::process);
+        let process = self.control.target.get().map(Session::process);
         loop {
             self.check()?;
             let Some(left) = deadline.checked_sub(self.start.elapsed()) else {
@@ -247,12 +320,12 @@ impl Output for WindowsOutput {
                         },
                     },
                 },
-                true,
+                None,
                 Some(POINT { x: s.x, y: s.y }),
             )?;
         }
         if s.kind != Kind::Move {
-            self.guarded_send(input(s), !s.kind.button() || mouse(s.code), None)?;
+            self.guarded_send(input(s), (s.kind == Kind::Down).then_some(s), None)?;
         }
         Ok(())
     }
@@ -262,22 +335,16 @@ impl Output for WindowsOutput {
         if s.kind != Kind::Up || s.at || !valid_key(s.code) {
             return Err("无效的释放动作".into());
         }
-        send_input(input(s))
+        let tag = self.control.gate.as_ref().map_or(0, |g| g.cleanup_tag());
+        send_input(tagged(input(s), tag))
     }
 }
-pub fn run(
-    plan: Plan,
-    control: Control,
-    hold: bool,
-    target: Option<Session>,
-    rule: Target,
-) -> Result<(), String> {
-    let mut out = WindowsOutput::new(control, hold, target)?;
-    if out.target.is_none() {
+pub fn run(plan: Plan, control: Control, hold: bool, rule: Target) -> Result<(), String> {
+    let mut out = WindowsOutput::new(control, hold)?;
+    if out.control.target.get().is_none() {
         out.wait(3000)?;
         let session = Session::lock(&rule)?;
-        out.control.watch(session.window());
-        out.target = Some(session);
+        out.control.watch(session)?;
     }
     out.check()?;
     engine::execute(&plan, &mut out)
@@ -307,15 +374,41 @@ mod tests {
         }
     }
     #[test]
+    fn tagged_events_without_target_are_stopped_and_cleanup_is_allowed() {
+        for key in [65, 1] {
+            let ctrl = Control::new(true).unwrap();
+            let gate = ctrl.gate.as_ref().unwrap();
+            assert!(!ctrl.intercept(0, None, None));
+            assert!(!ctrl.cancelled());
+            let result = gate.send(|tag| {
+                let data = tagged(input(Step::tap(key, 20, 1)), tag);
+                let extra = if mouse(key) {
+                    unsafe { data.Anonymous.mi.dwExtraInfo }
+                } else {
+                    unsafe { data.Anonymous.ki.dwExtraInfo }
+                };
+                assert_eq!(extra, tag);
+                assert!(crate::desktop::rejected_without_target(
+                    ctrl.clone(),
+                    extra,
+                    mouse(key)
+                ));
+                Ok(())
+            });
+            assert!(matches!(result, Err(Failure::Denied(_))));
+            assert!(ctrl.cancelled());
+            assert!(!ctrl.intercept(gate.cleanup_tag(), None, None));
+        }
+    }
+    #[test]
     fn switch_back_does_not_resume_a_hold() {
-        let ctrl = Control::new().unwrap();
-        let mut out = WindowsOutput::new(ctrl.clone(), false, None).unwrap();
+        let ctrl = Control::new(true).unwrap();
+        let mut out = WindowsOutput::new(ctrl.clone(), false).unwrap();
         ctrl.foreground_changed(42); // countdown has no target
-        ctrl.watch(41);
-        ctrl.foreground_changed(41);
+        ctrl.compare_window(41, 41);
         out.wait_interval(-10_000, None).unwrap();
-        ctrl.foreground_changed(42);
-        ctrl.foreground_changed(41);
+        ctrl.compare_window(41, 42);
+        ctrl.compare_window(41, 41);
         assert_eq!(out.wait(u64::MAX).unwrap_err(), LOST);
     }
     #[test]
@@ -324,7 +417,7 @@ mod tests {
             os::windows::process::CommandExt,
             process::{Command, Stdio},
         };
-        let out = WindowsOutput::new(Control::new().unwrap(), false, None).unwrap();
+        let out = WindowsOutput::new(Control::new(false).unwrap(), false).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg("--list")
             .stdout(Stdio::null())
@@ -337,8 +430,8 @@ mod tests {
     }
     #[test]
     fn interrupt_timer() {
-        let ctrl = Control::new().unwrap();
-        let mut out = WindowsOutput::new(ctrl.clone(), false, None).unwrap();
+        let ctrl = Control::new(false).unwrap();
+        let mut out = WindowsOutput::new(ctrl.clone(), false).unwrap();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             ctrl.stop()

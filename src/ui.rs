@@ -226,7 +226,7 @@ pub fn target_dialog(ui: &Editor, rule: &Target, paths: Vec<String>) {
         ui,
         "target",
         "指定目标程序",
-        "按完整路径匹配。切换窗口、最小化或程序退出时停止，切回后需手动重新启动。",
+        "绑定后开启游戏增强保护，发送前和输入时双重校验。失焦或退出即停，切回后需手动启动。拦截宏中的 Win 键、Alt + F4 和 Shift + Delete。",
         "保存设置",
     );
 }
@@ -316,8 +316,10 @@ pub fn previews(ui: &Editor) -> Result<(), String> {
     ui.window().set_size(slint::LogicalSize::new(1060., 674.));
     render(ui, &lib, -1);
     ui.set_saved("已保存到本机".into());
-    shot(ui, "build/rust.png")?;
     let demo = r"C:\Demo\Game.exe";
+    lib.edit().target = Target::Program(demo.into());
+    render(ui, &lib, -1);
+    shot(ui, "build/rust.png")?;
     target_dialog(
         ui,
         &Target::Program(demo.into()),
@@ -325,6 +327,8 @@ pub fn previews(ui: &Editor) -> Result<(), String> {
     );
     shot(ui, "build/target-picker.png")?;
     close_target(ui);
+    lib.edit().target = Target::Any;
+    render(ui, &lib, -1);
     export_dialog(ui);
     shot(ui, "build/export.png")?;
     let batch = crate::transfer::Import::read(std::path::Path::new("tests/legacy.xml"), &lib)?;
